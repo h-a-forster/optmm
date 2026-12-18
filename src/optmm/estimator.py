@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from optmm.pricing import compute_quoted_smile_slope
+
 
 @dataclass(frozen=True)
 class EstimatorConfig:
@@ -170,3 +172,120 @@ class BayesianToxicityEstimator:
         self._prev_mid = current_mid.copy()
         self._prev_delta = delta.copy() if delta is not None else None
         return self.p_stress
+
+
+@dataclass(frozen=True)
+class ShadowDeltaConfig:
+    """Hyperparameters for the strictly causal Shadow Delta estimator.
+
+    Estimates the total spot-implied-vol sensitivity per strike:
+        d(sigma_imp(K)) / dF = (1 / F) * (beta_level_t - lambda_slide_t * d(sigma_quoted)/d(ln K))
+    strictly from causal past spot/smile observations (F_s, sigma_quoted_s for s <= t)
+    and the desk's own current quoted smile slope (zero lookahead).
+    """
+
+    forgetting: float = 0.985  # Causal RLS forgetting factor (~65-bar effective window)
+    prior_var_bars: float = 5.0  # Bayesian shrinkage toward zero leverage in early steps
+    sigma_ref: float = 0.50  # Reference annualized vol for shrinkage scale
+    max_abs_beta: float = 3.0  # Safety bound on estimated spot-ATM-vol leverage beta
+    slide_forgetting: float = 0.95  # Fast forgetting for cross-strike sticky-delta identification
+    init_slide_weight: float = 0.0  # Neutral initial sticky-delta slide weight before step 1
+
+
+class ShadowDeltaEstimator:
+    """Strictly causal online estimator for skew-adjusted Shadow Delta across N parallel paths.
+
+    Automatically identifies both:
+    1. ``lambda_slide_t`` in [0, 1]: sticky-delta smile slide (1 = sticky-delta, 0 = sticky-strike)
+       via cross-strike demeaned IV changes against the desk's own previous quoted smile slope.
+    2. ``beta_level_t``: parallel spot-vol leverage d(sigma_ATM)/d(ln F) via causal
+       ridge-regularized recursive least squares over past spot returns and level IV moves.
+    """
+
+    def __init__(
+        self,
+        n_paths: int,
+        dt_years: float,
+        cfg: ShadowDeltaConfig | None = None,
+    ) -> None:
+        self.n_paths = n_paths
+        self.dt_years = dt_years
+        self.cfg = cfg or ShadowDeltaConfig()
+
+        self.cov_r_dvol = np.zeros(n_paths, dtype=np.float64)
+        self.var_r = np.zeros(n_paths, dtype=np.float64)
+        self.beta_level = np.zeros(n_paths, dtype=np.float64)
+
+        self.slide_num = np.zeros(n_paths, dtype=np.float64)
+        self.slide_den = np.zeros(n_paths, dtype=np.float64)
+        self.lambda_slide = np.full(n_paths, self.cfg.init_slide_weight, dtype=np.float64)
+
+        self._prev_res_vols: np.ndarray | None = None
+        self._prev_slope: np.ndarray | None = None
+
+    def seed_initial_smile(self, strikes: np.ndarray, res_vols: np.ndarray) -> None:
+        """Store t=0 quoted smile and its causal log-strike slope (no returns observed yet)."""
+        self._prev_res_vols = res_vols.copy()
+        self._prev_slope = compute_quoted_smile_slope(strikes, res_vols)
+
+    def update(
+        self,
+        log_ret: np.ndarray,
+        strikes: np.ndarray,
+        res_vols: np.ndarray,
+    ) -> None:
+        """Strictly causal update from step t -> t+1 spot return and desk's quoted smile."""
+        c = self.cfg
+        slope_now = compute_quoted_smile_slope(strikes, res_vols)
+
+        if self._prev_res_vols is not None and self._prev_slope is not None:
+            d_vols = res_vols - self._prev_res_vols  # (N, K)
+            mean_d_vol = np.mean(d_vols, axis=1)  # (N,)
+            mean_prev_slope = np.mean(self._prev_slope, axis=1)  # (N,)
+
+            # 1. Cross-strike demeaned regression identifies sticky-delta (1) vs sticky-strike (0)
+            y_demean = d_vols - mean_d_vol[:, np.newaxis]
+            x_demean = -(self._prev_slope - mean_prev_slope[:, np.newaxis]) * log_ret[:, np.newaxis]
+            self.slide_num = c.slide_forgetting * self.slide_num + np.sum(x_demean * y_demean, axis=1)
+            self.slide_den = c.slide_forgetting * self.slide_den + np.sum(x_demean * x_demean, axis=1)
+            has_curv = self.slide_den > 1e-12
+            safe_den = np.where(has_curv, self.slide_den, 1.0)
+            self.lambda_slide = np.where(
+                has_curv,
+                np.clip(self.slide_num / safe_den, 0.0, 1.0),
+                self.lambda_slide,
+            )
+
+            # 2. Recover parallel spot-vol level move and update causal RLS leverage beta
+            d_level = mean_d_vol + self.lambda_slide * mean_prev_slope * log_ret
+            self.cov_r_dvol = c.forgetting * self.cov_r_dvol + log_ret * d_level
+            self.var_r = c.forgetting * self.var_r + log_ret * log_ret
+            prior_var = c.prior_var_bars * (c.sigma_ref**2) * max(self.dt_years, 1e-12)
+            self.beta_level = np.clip(
+                self.cov_r_dvol / (self.var_r + prior_var),
+                -c.max_abs_beta,
+                c.max_abs_beta,
+            )
+
+        self._prev_res_vols = res_vols.copy()
+        self._prev_slope = slope_now
+
+    def predict_d_sigma_df(
+        self,
+        forward: np.ndarray,
+        strikes: np.ndarray,
+        quoted_res_vols: np.ndarray,
+    ) -> np.ndarray:
+        """Compute causal per-strike d(sigma_imp)/dF using current quoted smile slope.
+
+        Returns
+        -------
+        ndarray, shape (N, K)
+            Estimated d(sigma_imp(K)) / dF per strike for Shadow Delta hedging:
+            ``Delta_shadow = Delta_BS + Vega * d_sigma_df``.
+        """
+        slope = compute_quoted_smile_slope(strikes, quoted_res_vols)  # (N, K)
+        d_sigma_dlnf = (
+            self.beta_level[:, np.newaxis] - self.lambda_slide[:, np.newaxis] * slope
+        )
+        return d_sigma_dlnf / np.maximum(forward[:, np.newaxis], 1e-8)

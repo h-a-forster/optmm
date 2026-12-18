@@ -1,4 +1,4 @@
-"""Reproducible Monte Carlo experiment suite (Experiments 1-4) for optmm."""
+"""Reproducible Monte Carlo experiment suite (Experiments 1-6) for optmm."""
 
 from __future__ import annotations
 
@@ -10,6 +10,12 @@ from typing import Any
 
 import numpy as np
 
+from optmm.calendar import (
+    CalendarMarketConfig,
+    CalendarPolicyConfig,
+    run_calendar_simulation,
+    simulate_calendar_market_paths,
+)
 from optmm.deribit import (
     build_deribit_replay_paths,
     load_deribit_calibration,
@@ -18,7 +24,7 @@ from optmm.deribit import (
 from optmm.engine import SimulationResult, run_simulation
 from optmm.estimator import EstimatorConfig
 from optmm.flow import FlowConfig
-from optmm.market import MarketConfig, default_strikes, simulate_market_paths
+from optmm.market import MarketConfig, SmileDynamics, default_strikes, simulate_market_paths
 from optmm.policies import PolicyConfig
 
 
@@ -31,6 +37,8 @@ class ExperimentScale:
     n_exp3: int = 1000
     n_exp4_replay: int = 500
     n_exp4_mc: int = 1000
+    n_exp5: int = 1000
+    n_exp6: int = 1000
 
 
 def _base_policies(tx_bps: float = 2.0) -> dict[str, PolicyConfig]:
@@ -370,29 +378,348 @@ def run_experiment_4(
     return out
 
 
+def run_experiment_5(n_paths: int = 1000, seed: int = 505) -> dict[str, Any]:
+    """Experiment 5: Sticky-Delta vs. Sticky-Strike Shadow Delta Hedging under Spot-Vol Leverage."""
+    strikes = default_strikes(100.0, n_strikes=9, span_pct=0.12)
+    flow_cfg = FlowConfig(alpha_informed=0.05, uninformed_buy_bias=0.08)
+    rhos = [0.0, -0.4, -0.7]
+    sigma0 = 0.50
+    xi_v = 1.80
+    iv_speed = 0.95
+
+    policies = {
+        "fixed_bs": PolicyConfig(name="fixed_interval", hedge_tx_cost_bps=2.0, hedge_interval=1, use_shadow_delta=False),
+        "fixed_shadow": PolicyConfig(name="fixed_interval", hedge_tx_cost_bps=2.0, hedge_interval=1, use_shadow_delta=True),
+        "ww_bs": PolicyConfig(name="whalley_wilmott", hedge_tx_cost_bps=2.0, risk_aversion=0.08, use_shadow_delta=False),
+        "ww_shadow": PolicyConfig(name="whalley_wilmott", hedge_tx_cost_bps=2.0, risk_aversion=0.08, use_shadow_delta=True),
+    }
+
+    regimes_out: dict[str, list[dict[str, Any]]] = {}
+    diag_traces: dict[str, dict[str, Any]] = {}
+
+    for dyn_idx, dyn in enumerate(("sticky_delta", "sticky_strike")):
+        dyn_typed: SmileDynamics = dyn  # type: ignore[assignment]
+        rows: list[dict[str, Any]] = []
+        for rho_idx, rho in enumerate(rhos):
+            # Heston/SABR short-maturity skew b1 ~ 0.5 * (rho * xi_v / (2 * sigma0)) (Bergomi SSR ~ 2)
+            skew_b1 = 0.5 * (rho * xi_v / (2.0 * sigma0))
+            true_beta_atm = iv_speed * (rho * xi_v / (2.0 * sigma0))
+            mcfg = MarketConfig(
+                strikes=strikes,
+                f0=100.0,
+                ttm0=14.0 / 365.0,
+                n_steps=192,
+                regime_mode="calm",
+                sigma_calm=sigma0,
+                kappa_v=5.0,
+                xi_v=xi_v,
+                rho_sv=rho,
+                iv_adjust_speed=iv_speed,
+                skew_b1=skew_b1,
+                curv_b2=2.0,
+                smile_dynamics=dyn_typed,
+            )
+            paths = simulate_market_paths(mcfg, n_paths=n_paths, seed=seed + dyn_idx * 100 + rho_idx * 10)
+            est_cfg = EstimatorConfig(sigma_calm=sigma0, sigma_stress=0.90)
+
+            pol_metrics: dict[str, dict[str, float]] = {}
+            for pname, pcfg in policies.items():
+                sim = run_simulation(
+                    paths=paths,
+                    policy=pcfg,
+                    flow_cfg=flow_cfg,
+                    estimator_cfg=est_cfg,
+                    seed=seed + 500 + rho_idx,
+                    verify_quotes_no_arb=True,
+                )
+                pol_metrics[pname] = sim.summary_metrics()
+
+            fx_bs = pol_metrics["fixed_bs"]
+            fx_sh = pol_metrics["fixed_shadow"]
+            ww_bs = pol_metrics["ww_bs"]
+            ww_sh = pol_metrics["ww_shadow"]
+
+            rows.append(
+                {
+                    "rho": rho,
+                    "skew_b1": round(skew_b1, 4),
+                    "true_beta_atm": round(true_beta_atm, 4),
+                    "policies": pol_metrics,
+                    "fixed_dvtx_red_pct": float(
+                        (1.0 - fx_sh["std_delta_vega_tx"] / max(fx_bs["std_delta_vega_tx"], 1e-12)) * 100.0
+                    ),
+                    "fixed_std_red_pct": float(
+                        (1.0 - fx_sh["std_pnl"] / max(fx_bs["std_pnl"], 1e-12)) * 100.0
+                    ),
+                    "fixed_cvar_gain": float(fx_sh["cvar05_pnl"] - fx_bs["cvar05_pnl"]),
+                    "ww_dvtx_red_pct": float(
+                        (1.0 - ww_sh["std_delta_vega_tx"] / max(ww_bs["std_delta_vega_tx"], 1e-12)) * 100.0
+                    ),
+                    "ww_std_red_pct": float(
+                        (1.0 - ww_sh["std_pnl"] / max(ww_bs["std_pnl"], 1e-12)) * 100.0
+                    ),
+                    "ww_cvar_gain": float(ww_sh["cvar05_pnl"] - ww_bs["cvar05_pnl"]),
+                }
+            )
+
+            # Capture a clean single-path diagnostic trace at rho = -0.7 for Panel C
+            if rho == -0.7:
+                # Pick a path with a clear spot drawdown so spot-vol leverage protection is visible
+                min_ret = np.min(paths.forwards / 100.0 - 1.0, axis=1)
+                diag_idx = int(np.argsort(min_ret)[max(0, n_paths // 10)])
+                single_p = type(paths)(
+                    forwards=paths.forwards[diag_idx : diag_idx + 1].copy(),
+                    atm_ivs=paths.atm_ivs[diag_idx : diag_idx + 1].copy(),
+                    strike_vols=paths.strike_vols[diag_idx : diag_idx + 1].copy(),
+                    regimes=paths.regimes[diag_idx : diag_idx + 1].copy(),
+                    inst_vols=paths.inst_vols[diag_idx : diag_idx + 1].copy(),
+                    jump_sizes=paths.jump_sizes[diag_idx : diag_idx + 1].copy(),
+                    ttms=paths.ttms.copy(),
+                    strikes=paths.strikes.copy(),
+                    ref_half_spreads=paths.ref_half_spreads.copy(),
+                    dt_years=paths.dt_years,
+                    rate=paths.rate,
+                )
+                tr_bs = run_simulation(single_p, policies["fixed_bs"], flow_cfg, est_cfg, seed=seed + 777, record_trace=True)
+                tr_sh = run_simulation(single_p, policies["fixed_shadow"], flow_cfg, est_cfg, seed=seed + 777, record_trace=True)
+                assert tr_bs.trace is not None and tr_sh.trace is not None
+                assert tr_sh.trace.shadow_beta_level is not None and tr_sh.trace.shadow_lambda_slide is not None
+                diag_traces[dyn] = {
+                    "path_index": diag_idx,
+                    "true_beta_atm": true_beta_atm,
+                    "forwards": tr_sh.trace.forwards.tolist(),
+                    "atm_ivs": tr_sh.trace.atm_ivs.tolist(),
+                    "shadow_beta_level": tr_sh.trace.shadow_beta_level.tolist(),
+                    "shadow_lambda_slide": tr_sh.trace.shadow_lambda_slide.tolist(),
+                    "cum_pnl_bs": tr_bs.trace.cum_pnl.tolist(),
+                    "cum_pnl_shadow": tr_sh.trace.cum_pnl.tolist(),
+                }
+
+        regimes_out[dyn] = rows
+
+    # Pure sticky-delta smile-slide ablation at rho = 0 with fixed steep put skew b1 = -0.65
+    pure_sd_cfg = MarketConfig(
+        strikes=strikes,
+        f0=100.0,
+        ttm0=14.0 / 365.0,
+        n_steps=192,
+        regime_mode="calm",
+        sigma_calm=sigma0,
+        kappa_v=5.0,
+        xi_v=0.60,
+        rho_sv=0.0,
+        iv_adjust_speed=iv_speed,
+        skew_b1=-0.65,
+        curv_b2=2.0,
+        smile_dynamics="sticky_delta",
+    )
+    pure_sd_paths = simulate_market_paths(pure_sd_cfg, n_paths=n_paths, seed=seed + 900)
+    pure_sd_metrics: dict[str, dict[str, float]] = {}
+    for pname, pcfg in policies.items():
+        sim = run_simulation(
+            paths=pure_sd_paths,
+            policy=pcfg,
+            flow_cfg=flow_cfg,
+            estimator_cfg=EstimatorConfig(sigma_calm=sigma0, sigma_stress=0.90),
+            seed=seed + 901,
+            verify_quotes_no_arb=True,
+        )
+        pure_sd_metrics[pname] = sim.summary_metrics()
+    pure_sd_out = {
+        "rho": 0.0,
+        "skew_b1": -0.65,
+        "policies": pure_sd_metrics,
+        "fixed_dvtx_red_pct": float(
+            (1.0 - pure_sd_metrics["fixed_shadow"]["std_delta_vega_tx"] / max(pure_sd_metrics["fixed_bs"]["std_delta_vega_tx"], 1e-12)) * 100.0
+        ),
+        "ww_dvtx_red_pct": float(
+            (1.0 - pure_sd_metrics["ww_shadow"]["std_delta_vega_tx"] / max(pure_sd_metrics["ww_bs"]["std_delta_vega_tx"], 1e-12)) * 100.0
+        ),
+    }
+
+    return {
+        "n_paths": n_paths,
+        "seed": seed,
+        "rhos": rhos,
+        "regimes": regimes_out,
+        "pure_sticky_delta_rho0": pure_sd_out,
+        "diagnostic_traces": diag_traces,
+    }
+
+
+def run_experiment_6(n_paths: int = 1000, seed: int = 606) -> dict[str, Any]:
+    """Experiment 6: Two-Expiry Calendar Book (7d + 30d) & Cross-Expiry Gamma/Vega Hedging."""
+    strikes = default_strikes(100.0, n_strikes=7, span_pct=0.12)
+    cal_cfg = CalendarMarketConfig(
+        strikes=strikes,
+        f0=100.0,
+        ttm_front0=7.0 / 365.0,
+        ttm_back0=30.0 / 365.0,
+        n_steps=192,
+        regime_mode="vol_jump",
+        back_spread_vol_pts=0.0090,
+    )
+    paths = simulate_calendar_market_paths(cal_cfg, n_paths=n_paths, seed=seed)
+    flow_cfg = FlowConfig(alpha_informed=0.20, uninformed_buy_bias=0.08)
+    est_cfg = EstimatorConfig(sigma_calm=cal_cfg.sigma_calm, sigma_stress=cal_cfg.sigma_stress)
+
+    # Verify global total-variance monotonicity w(k, T_back) >= w(k, T_front) across 100% of paths/steps/strikes
+    w_front_all = (paths.strike_vols_front**2) * paths.ttms_front[np.newaxis, :, np.newaxis]
+    w_back_all = (paths.strike_vols_back**2) * paths.ttms_back[np.newaxis, :, np.newaxis]
+    min_calendar_var_gap = float(np.min(w_back_all - w_front_all))
+
+    named_policies = [
+        CalendarPolicyConfig(
+            label="spot_delta_fixed",
+            base_policy=PolicyConfig(name="fixed_interval", hedge_tx_cost_bps=2.0, hedge_interval=1),
+            enable_calendar_hedge=False,
+        ),
+        CalendarPolicyConfig(
+            label="spot_delta_ww",
+            base_policy=PolicyConfig(name="whalley_wilmott", hedge_tx_cost_bps=2.0, risk_aversion=0.08),
+            enable_calendar_hedge=False,
+        ),
+        CalendarPolicyConfig(
+            label="cal_hedge_loose",
+            base_policy=PolicyConfig(name="whalley_wilmott", hedge_tx_cost_bps=2.0, risk_aversion=0.08),
+            enable_calendar_hedge=True,
+            gamma_hedge_thresh_mult=20.0,
+            vega_hedge_thresh_mult=25.0,
+            hedge_target_frac=0.50,
+        ),
+        CalendarPolicyConfig(
+            label="cal_hedge_balanced",
+            base_policy=PolicyConfig(name="whalley_wilmott", hedge_tx_cost_bps=2.0, risk_aversion=0.08),
+            enable_calendar_hedge=True,
+            gamma_hedge_thresh_mult=6.0,
+            vega_hedge_thresh_mult=7.5,
+            hedge_target_frac=0.50,
+        ),
+        CalendarPolicyConfig(
+            label="cal_hedge_tight",
+            base_policy=PolicyConfig(name="whalley_wilmott", hedge_tx_cost_bps=2.0, risk_aversion=0.08),
+            enable_calendar_hedge=True,
+            gamma_hedge_thresh_mult=2.0,
+            vega_hedge_thresh_mult=2.5,
+            hedge_target_frac=0.40,
+        ),
+        CalendarPolicyConfig(
+            label="cal_full_desk",
+            base_policy=PolicyConfig(name="full_desk", hedge_tx_cost_bps=2.0, risk_aversion=0.08),
+            enable_calendar_hedge=True,
+            gamma_hedge_thresh_mult=6.0,
+            vega_hedge_thresh_mult=7.5,
+            hedge_target_frac=0.50,
+        ),
+    ]
+
+    policy_summary: dict[str, dict[str, float]] = {}
+    pnl_samples: dict[str, list[float]] = {}
+    for cp in named_policies:
+        res = run_calendar_simulation(
+            paths=paths,
+            cal_policy=cp,
+            flow_cfg=flow_cfg,
+            estimator_cfg=est_cfg,
+            seed=seed + 700,
+            verify_no_arb=True,
+        )
+        policy_summary[cp.label] = res.summary_metrics()
+        pnl_samples[cp.label] = res.attribution.exact_total_pnl.tolist()
+
+    # Spread-cost vs. Tail-CVaR Pareto frontier sweep over cross-expiry Gamma/Vega trigger thresholds
+    thresh_grid: list[float | None] = [None, 45.0, 30.0, 20.0, 12.0, 6.0, 3.0, 1.5]
+    frontier_rows: list[dict[str, float]] = []
+    for mult in thresh_grid:
+        if mult is None:
+            cp = CalendarPolicyConfig(
+                label="spot_only",
+                base_policy=PolicyConfig(name="whalley_wilmott", hedge_tx_cost_bps=2.0, risk_aversion=0.08),
+                enable_calendar_hedge=False,
+            )
+            thresh_val = -1.0  # sentinel for infinity / disabled
+        else:
+            cp = CalendarPolicyConfig(
+                label=f"mult_{mult:g}",
+                base_policy=PolicyConfig(name="whalley_wilmott", hedge_tx_cost_bps=2.0, risk_aversion=0.08),
+                enable_calendar_hedge=True,
+                gamma_hedge_thresh_mult=mult,
+                vega_hedge_thresh_mult=mult * 1.25,
+                hedge_target_frac=0.50,
+            )
+            thresh_val = mult
+        res = run_calendar_simulation(
+            paths=paths,
+            cal_policy=cp,
+            flow_cfg=flow_cfg,
+            estimator_cfg=est_cfg,
+            seed=seed + 700,
+            verify_no_arb=True,
+        )
+        row = res.summary_metrics()
+        row["thresh_mult"] = thresh_val
+        frontier_rows.append(row)
+
+    # Snapshot mean initial and peak-stress front vs back smiles & total variance for Panel A
+    peak_idx = int(np.argmax(np.max(paths.atm_ivs_front, axis=1)))
+    peak_step = int(np.argmax(paths.atm_ivs_front[peak_idx]))
+    surface_snapshot = {
+        "strikes": strikes.tolist(),
+        "ttm_front_days": float(cal_cfg.ttm_front0 * 365.0),
+        "ttm_back_days": float(cal_cfg.ttm_back0 * 365.0),
+        "init_iv_front": np.mean(paths.strike_vols_front[:, 0, :], axis=0).tolist(),
+        "init_iv_back": np.mean(paths.strike_vols_back[:, 0, :], axis=0).tolist(),
+        "init_w_front": (np.mean(w_front_all[:, 0, :], axis=0)).tolist(),
+        "init_w_back": (np.mean(w_back_all[:, 0, :], axis=0)).tolist(),
+        "peak_iv_front": paths.strike_vols_front[peak_idx, peak_step, :].tolist(),
+        "peak_iv_back": paths.strike_vols_back[peak_idx, peak_step, :].tolist(),
+        "peak_w_front": w_front_all[peak_idx, peak_step, :].tolist(),
+        "peak_w_back": w_back_all[peak_idx, peak_step, :].tolist(),
+        "min_calendar_var_gap": min_calendar_var_gap,
+    }
+
+    return {
+        "n_paths": n_paths,
+        "seed": seed,
+        "ttm_front_days": float(cal_cfg.ttm_front0 * 365.0),
+        "ttm_back_days": float(cal_cfg.ttm_back0 * 365.0),
+        "min_calendar_var_gap": min_calendar_var_gap,
+        "policies": policy_summary,
+        "threshold_frontier": frontier_rows,
+        "surface_snapshot": surface_snapshot,
+        "pnl_samples": pnl_samples,
+    }
+
+
 def run_all_experiments(
     output_dir: Path,
     scale: ExperimentScale | None = None,
 ) -> dict[str, Any]:
-    """Run all 4 experiments, save structured JSON metrics, and return combined payload."""
+    """Run all 6 experiments, save structured JSON metrics, and return combined payload."""
     sc = scale or ExperimentScale()
     output_dir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
-    print(f"[1/4] Running Experiment 1: Hidden Gamma Trap (N={sc.n_exp1} paths/regime)...")
+    print(f"[1/6] Running Experiment 1: Hidden Gamma Trap (N={sc.n_exp1} paths/regime)...")
     exp1 = run_experiment_1(n_paths=sc.n_exp1)
 
-    print(f"[2/4] Running Experiment 2: Hedging-Band vs Tx-Cost Pareto Frontier (N={sc.n_exp2})...")
+    print(f"[2/6] Running Experiment 2: Hedging-Band vs Tx-Cost Pareto Frontier (N={sc.n_exp2})...")
     exp2 = run_experiment_2(n_paths=sc.n_exp2)
 
-    print(f"[3/4] Running Experiment 3: Informed Vol-Flow Adverse Selection & Bayesian Defense (N={sc.n_exp3})...")
+    print(f"[3/6] Running Experiment 3: Informed Vol-Flow Adverse Selection & Bayesian Defense (N={sc.n_exp3})...")
     exp3 = run_experiment_3(n_paths=sc.n_exp3)
 
-    print(f"[4/4] Running Experiment 4: Real Deribit 2026-11-25 BTC/ETH Replay & Stress MC (N={sc.n_exp4_replay}/{sc.n_exp4_mc})...")
+    print(f"[4/6] Running Experiment 4: Real Deribit 2026-11-25 BTC/ETH Replay & Stress MC (N={sc.n_exp4_replay}/{sc.n_exp4_mc})...")
     exp4 = run_experiment_4(n_replay_paths=sc.n_exp4_replay, n_mc_paths=sc.n_exp4_mc)
 
+    print(f"[5/6] Running Experiment 5: Sticky-Delta vs Sticky-Strike Shadow Delta Hedging (N={sc.n_exp5})...")
+    exp5 = run_experiment_5(n_paths=sc.n_exp5)
+
+    print(f"[6/6] Running Experiment 6: Two-Expiry Calendar Book & Cross-Expiry Hedging (N={sc.n_exp6})...")
+    exp6 = run_experiment_6(n_paths=sc.n_exp6)
+
     elapsed = time.perf_counter() - t0
-    print(f"All 4 experiments finished in {elapsed:.1f}s.")
+    print(f"All 6 experiments finished in {elapsed:.1f}s.")
 
     # Save compact summary JSON (excluding large raw sample arrays for clean git diff)
     compact = {
@@ -414,6 +741,8 @@ def run_all_experiments(
                 for ak, av in exp4["assets"].items()
             },
         },
+        "exp5": {k: v for k, v in exp5.items() if k != "diagnostic_traces"},
+        "exp6": {k: v for k, v in exp6.items() if k != "pnl_samples"},
     }
     (output_dir / "experiment_summary.json").write_text(
         json.dumps(compact, indent=2), encoding="utf-8"
@@ -424,5 +753,7 @@ def run_all_experiments(
         "exp2": exp2,
         "exp3": exp3,
         "exp4": exp4,
+        "exp5": exp5,
+        "exp6": exp6,
         "elapsed_seconds": elapsed,
     }

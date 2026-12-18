@@ -442,3 +442,186 @@ def enforce_arbitrage_free_smile(
         if not np.any(bad):
             break
     return vols
+
+
+def compute_quoted_smile_slope(
+    strikes: np.ndarray,
+    strike_vols: np.ndarray,
+) -> np.ndarray:
+    """Compute d(sigma)/d(ln K) strictly causally from a quoted strike-vol curve.
+
+    Uses 3-point non-uniform Lagrange differentiation in ln(K), which is exact to machine
+    precision for any quadratic log-moneyness smile across both interior and wing strikes.
+
+    Parameters
+    ----------
+    strikes : ndarray, shape (K,)
+        Sorted positive option strikes.
+    strike_vols : ndarray, shape (..., K)
+        Desk's current quoted implied volatility curve per strike.
+
+    Returns
+    -------
+    ndarray, shape (..., K)
+        Local smile slope d(sigma)/d(ln K) at every strike.
+    """
+    k_arr = np.asarray(strikes, dtype=np.float64)
+    vols = np.asarray(strike_vols, dtype=np.float64)
+    n_k = k_arr.shape[0]
+    if n_k <= 1:
+        return np.zeros_like(vols, dtype=np.float64)
+
+    x = np.log(k_arr)
+    if n_k == 2:
+        slope = (vols[..., 1:2] - vols[..., 0:1]) / (x[1] - x[0])
+        return np.repeat(slope, 2, axis=-1)
+
+    out = np.empty_like(vols, dtype=np.float64)
+
+    # Interior strikes j = 1 .. K-2
+    h_l = x[1:-1] - x[:-2]
+    h_r = x[2:] - x[1:-1]
+    c_m = -h_r / (h_l * (h_l + h_r))
+    c_0 = (h_r - h_l) / (h_l * h_r)
+    c_p = h_l / (h_r * (h_l + h_r))
+    out[..., 1:-1] = c_m * vols[..., :-2] + c_0 * vols[..., 1:-1] + c_p * vols[..., 2:]
+
+    # Left boundary j = 0
+    h1 = x[1] - x[0]
+    h2 = x[2] - x[1]
+    out[..., 0] = (
+        (-(2.0 * h1 + h2) / (h1 * (h1 + h2))) * vols[..., 0]
+        + ((h1 + h2) / (h1 * h2)) * vols[..., 1]
+        - (h1 / (h2 * (h1 + h2))) * vols[..., 2]
+    )
+
+    # Right boundary j = K-1
+    h1_r = x[-2] - x[-3]
+    h2_r = x[-1] - x[-2]
+    out[..., -1] = (
+        (h2_r / (h1_r * (h1_r + h2_r))) * vols[..., -3]
+        - ((h1_r + h2_r) / (h1_r * h2_r)) * vols[..., -2]
+        + ((h1_r + 2.0 * h2_r) / (h2_r * (h1_r + h2_r))) * vols[..., -1]
+    )
+    return out
+
+
+def enforce_calendar_no_arbitrage(
+    forward: np.ndarray,
+    strikes: np.ndarray,
+    ttm_front: float,
+    ttm_back: float,
+    vols_front: np.ndarray,
+    vols_back: np.ndarray,
+    atm_iv_front: np.ndarray,
+    atm_iv_back: np.ndarray,
+    rate: float = 0.0,
+    min_var_gap: float = 1e-10,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Enforce BOTH single-slice no-arb (front & back) AND calendar total-variance monotonicity.
+
+    Guarantees on 100% of paths:
+    1. Front and back slices individually satisfy put-call parity, vertical monotonicity,
+       and butterfly convexity.
+    2. Total implied variance is non-decreasing in maturity at every strike:
+       ``w(K, T_back) = sigma_back(K)^2 * T_back >= sigma_front(K)^2 * T_front = w(K, T_front)``.
+    """
+    if ttm_back <= ttm_front:
+        raise ValueError(f"Expected ttm_back ({ttm_back}) > ttm_front ({ttm_front})")
+
+    vf = enforce_arbitrage_free_smile(forward, strikes, ttm_front, vols_front, atm_iv_front, rate=rate)
+    vb = enforce_arbitrage_free_smile(forward, strikes, ttm_back, vols_back, atm_iv_back, rate=rate)
+
+    w_front = (vf * vf) * ttm_front
+    min_vb = np.sqrt(np.maximum(w_front + min_var_gap, 1e-12) / ttm_back)
+    if not np.any(vb < min_vb):
+        return vf, vb
+
+    # First try minimal point-wise lift of back vols where total variance would invert
+    vb_lifted = np.maximum(vb, min_vb)
+    f = np.asarray(forward, dtype=np.float64)
+    n_k = len(strikes)
+    if n_k < 2:
+        return vf, vb_lifted
+
+    dk = np.diff(strikes)[np.newaxis, :]
+    tol = (1e-10 * np.maximum(1.0, np.abs(f) / 100.0))[:, np.newaxis]
+
+    def _slice_bad(v: np.ndarray) -> np.ndarray:
+        ch = price_full_chain(f, strikes, ttm_back, v, rate=rate)
+        c_mid = ch.price[:, :n_k]
+        p_mid = ch.price[:, n_k:]
+        bad = np.any(np.diff(c_mid, axis=1) > tol, axis=1) | np.any(np.diff(p_mid, axis=1) < -tol, axis=1)
+        if n_k >= 3:
+            slopes = np.diff(c_mid, axis=1) / dk
+            bad |= np.any(np.diff(slopes, axis=1) < -tol, axis=1)
+        return bad
+
+    bad = _slice_bad(vb_lifted)
+    if not np.any(bad):
+        return vf, vb_lifted
+
+    # For any path where point-wise lift created a butterfly kink, try a clean parallel lift first
+    parallel_lift = np.max(np.maximum(min_vb - vb, 0.0), axis=1, keepdims=True)
+    vb_lifted[bad] = vb[bad] + parallel_lift[bad]
+    bad = _slice_bad(vb_lifted)
+    if not np.any(bad):
+        return vf, vb_lifted
+
+    # Ultimate fallback: damp back smile wings toward a flat vol >= max_K min_vb(K),
+    # which is guaranteed to satisfy both single-slice convexity and w_back >= w_front everywhere.
+    flat_floor = np.maximum(np.asarray(atm_iv_back, dtype=np.float64)[:, np.newaxis], np.max(min_vb, axis=1, keepdims=True))
+    orig_bad = vb_lifted.copy()
+    for damp in (0.50, 0.25, 0.10, 0.0):
+        cand = np.maximum(flat_floor + damp * (orig_bad - flat_floor), min_vb)
+        vb_lifted[bad] = cand[bad]
+        bad = _slice_bad(vb_lifted)
+        if not np.any(bad):
+            break
+    return vf, vb_lifted
+
+
+def count_calendar_no_arbitrage_violations(
+    strikes: np.ndarray,
+    forwards: np.ndarray,
+    ttm_front: float,
+    ttm_back: float,
+    vols_front: np.ndarray,
+    vols_back: np.ndarray,
+    mid_front: np.ndarray,
+    mid_back: np.ndarray,
+    bid_front: np.ndarray | None = None,
+    ask_front: np.ndarray | None = None,
+    bid_back: np.ndarray | None = None,
+    ask_back: np.ndarray | None = None,
+    rate: float = 0.0,
+    tol: float = 1e-10,
+) -> int:
+    """Vectorized verification of calendar total-variance and mid/quote no-arbitrage across ALL paths.
+
+    Checks on every path and every strike K:
+    1. Total implied variance monotonicity: ``w(K, T_back) >= w(K, T_front) - tol``.
+    2. Forward-value mid monotonicity: ``exp(r*T_back) * V_mid(K, T_back) >= exp(r*T_front) * V_mid(K, T_front) - tol``.
+    3. Forward-value quote calendar no-arb (when bid/ask provided):
+       ``exp(r*T_front) * V_bid(K, T_front) <= exp(r*T_back) * V_ask(K, T_back) + tol``.
+    """
+    _ = strikes  # kept for signature symmetry with count_chain_no_arbitrage_violations
+    f = np.asarray(forwards, dtype=np.float64)
+    eff_tol = (tol * np.maximum(1.0, np.abs(f) / 100.0))[:, np.newaxis]
+
+    w_front = (vols_front * vols_front) * ttm_front
+    w_back = (vols_back * vols_back) * ttm_back
+    bad = np.any(w_back < w_front - tol, axis=1)
+
+    inv_disc_f = float(np.exp(rate * ttm_front))
+    inv_disc_b = float(np.exp(rate * ttm_back))
+    bad |= np.any(inv_disc_b * mid_back < inv_disc_f * mid_front - eff_tol, axis=1)
+
+    if bid_front is not None and ask_back is not None:
+        bad |= np.any(inv_disc_f * bid_front > inv_disc_b * ask_back + eff_tol, axis=1)
+    if ask_front is not None and bid_back is not None:
+        # Also verify non-crossed quotes individually (caught by single-slice too)
+        bad |= np.any(bid_front > ask_front + eff_tol, axis=1) if bid_front is not None else False
+        bad |= np.any(bid_back > ask_back + eff_tol, axis=1) if ask_back is not None else False
+
+    return int(np.sum(bad))

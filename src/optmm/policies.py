@@ -7,6 +7,7 @@ from typing import Literal
 
 import numpy as np
 
+from optmm.estimator import ShadowDeltaConfig
 from optmm.pricing import ChainValuation, price_full_chain
 
 PolicyName = Literal[
@@ -56,6 +57,11 @@ class PolicyConfig:
 
     # Enable/disable Bayesian filter (for ablation study in Exp 3)
     use_bayesian_filter: bool = True
+
+    # Enable/disable strictly causal Shadow Delta hedging (Exp 5):
+    # Delta_shadow = Delta_BS + Vega * (d_sigma_imp / dF)
+    use_shadow_delta: bool = False
+    shadow_delta_cfg: ShadowDeltaConfig | None = None
 
     @property
     def tx_cost_rate(self) -> float:
@@ -335,13 +341,20 @@ def compute_delta_hedge(
     chain: ChainValuation,
     p_stress: np.ndarray,
     rate: float = 0.0,
+    shadow_d_sigma_df: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute underlying delta-hedge trade du (positive = buy underlying, negative = sell)."""
     n_paths = forward.shape[0]
     if policy.name == "unhedged":
         return np.zeros(n_paths, dtype=np.float64)
 
-    net_delta = np.sum(option_pos * chain.delta, axis=1) + underlying_pos
+    if policy.use_shadow_delta and shadow_d_sigma_df is not None:
+        d_sigma_both = np.concatenate([shadow_d_sigma_df, shadow_d_sigma_df], axis=1)
+        eff_delta = chain.delta + chain.vega * d_sigma_both
+    else:
+        eff_delta = chain.delta
+
+    net_delta = np.sum(option_pos * eff_delta, axis=1) + underlying_pos
 
     if policy.name == "fixed_interval":
         interval = max(1, policy.hedge_interval)

@@ -10,6 +10,7 @@ import numpy as np
 from optmm.pricing import enforce_arbitrage_free_smile, price_full_chain, smile_iv
 
 RegimeMode = Literal["calm", "vol_jump", "regime_switch"]
+SmileDynamics = Literal["sticky_delta", "sticky_strike"]
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,7 @@ class MarketConfig:
     skew_b1: float = -0.50
     curv_b2: float = 2.00
     skew_stress_add: float = -0.30
+    smile_dynamics: SmileDynamics = "sticky_delta"
 
     # Reference market half-spreads (USD); if None, derived from initial vega + tick floor
     ref_half_spreads: np.ndarray | None = None
@@ -154,11 +156,13 @@ def simulate_market_paths(
     regimes[:, 0] = reg_t
     inst_vols[:, 0] = np.sqrt(var_t)
     b1_t = cfg.skew_b1 + np.where(reg_t == 1, cfg.skew_stress_add, 0.0)
+    f_ref_fixed = np.full(n_paths, cfg.f0, dtype=np.float64)
+    smile_ref0 = f_t if cfg.smile_dynamics == "sticky_delta" else f_ref_fixed
     strike_vols[:, 0, :] = enforce_arbitrage_free_smile(
         f_t,
         strikes,
         float(ttms[0]),
-        smile_iv(strikes, f_t, iv_t, skew_b1=b1_t, curv_b2=cfg.curv_b2),
+        smile_iv(strikes, smile_ref0, iv_t, skew_b1=b1_t, curv_b2=cfg.curv_b2),
         iv_t,
         rate=cfg.rate,
     )
@@ -224,11 +228,12 @@ def simulate_market_paths(
         regimes[:, t + 1] = reg_t
         inst_vols[:, t + 1] = inst_vol_next
         jump_sizes[:, t + 1] = j_log
+        smile_ref_t = f_t if cfg.smile_dynamics == "sticky_delta" else f_ref_fixed
         strike_vols[:, t + 1, :] = enforce_arbitrage_free_smile(
             f_t,
             strikes,
             float(ttms[t + 1]),
-            smile_iv(strikes, f_t, iv_t, skew_b1=b1_t, curv_b2=cfg.curv_b2),
+            smile_iv(strikes, smile_ref_t, iv_t, skew_b1=b1_t, curv_b2=cfg.curv_b2),
             iv_t,
             rate=cfg.rate,
         )

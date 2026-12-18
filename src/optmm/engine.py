@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from optmm.attribution import PnLAttribution
-from optmm.estimator import BayesianToxicityEstimator, EstimatorConfig
+from optmm.estimator import BayesianToxicityEstimator, EstimatorConfig, ShadowDeltaEstimator
 from optmm.flow import FlowConfig, precompute_informed_signals, sample_step_fills
 from optmm.market import MarketPaths
 from optmm.policies import PolicyConfig, compute_delta_hedge, compute_desk_quotes
@@ -30,6 +30,9 @@ class PathTrace:
     port_vega: np.ndarray
     cum_pnl: np.ndarray
     hedge_trades: np.ndarray
+    shadow_beta_level: np.ndarray | None = None
+    shadow_lambda_slide: np.ndarray | None = None
+    net_shadow_delta: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,7 @@ class SimulationResult:
         p05 = float(np.percentile(pnl, 5))
         cvar05 = float(np.mean(pnl[pnl <= p05])) if np.any(pnl <= p05) else p05
         hedge_pnl = self.attribution.delta_pnl + self.attribution.hedge_tx_cost
+        spot_vol_hedge_pnl = self.attribution.delta_pnl + self.attribution.vega_pnl + self.attribution.hedge_tx_cost
         out = {
             "mean_pnl": mean_pnl,
             "std_pnl": std_pnl,
@@ -76,6 +80,8 @@ class SimulationResult:
             "mean_rms_delta": float(np.mean(self.rms_net_delta)),
             "mean_hedge_pnl": float(np.mean(hedge_pnl)),
             "std_hedge_pnl": float(np.std(hedge_pnl, ddof=1)) if hedge_pnl.size > 1 else 0.0,
+            "mean_delta_vega_tx": float(np.mean(spot_vol_hedge_pnl)),
+            "std_delta_vega_tx": float(np.std(spot_vol_hedge_pnl, ddof=1)) if spot_vol_hedge_pnl.size > 1 else 0.0,
             "arb_violations": float(self.arb_violations),
         }
         out.update(self.attribution.summary_means())
@@ -145,8 +151,13 @@ def run_simulation(
     opt_pos = np.zeros((n_paths, n_contracts), dtype=np.float64)
     und_pos = np.zeros(n_paths, dtype=np.float64)
 
-    # Causal Bayesian estimator
+    # Causal Bayesian estimator & optional causal Shadow Delta estimator
     est = BayesianToxicityEstimator(n_paths=n_paths, dt_years=paths.dt_years, cfg=estimator_cfg)
+    shadow_est = (
+        ShadowDeltaEstimator(n_paths=n_paths, dt_years=paths.dt_years, cfg=policy.shadow_delta_cfg)
+        if policy.use_shadow_delta
+        else None
+    )
 
     # Accumulators + Neumaier compensation buffers for exact P&L conservation
     attrib = PnLAttribution.zeros(n_paths)
@@ -171,6 +182,9 @@ def run_simulation(
         tr_vega = np.zeros(m + 1, dtype=np.float64)
         tr_pnl = np.zeros(m + 1, dtype=np.float64)
         tr_hedge = np.zeros(m + 1, dtype=np.float64)
+        tr_shadow_beta = np.zeros(m + 1, dtype=np.float64) if shadow_est is not None else None
+        tr_shadow_slide = np.zeros(m + 1, dtype=np.float64) if shadow_est is not None else None
+        tr_net_shadow_delta = np.zeros(m + 1, dtype=np.float64) if shadow_est is not None else None
         tr_p_stress[0] = est.p_stress[0]
         tr_p_regime[0] = est.p_regime[0]
         tr_p_toxic[0] = est.p_toxic[0]
@@ -235,6 +249,13 @@ def run_simulation(
         lot_size=flow_cfg.lot_size,
     )
 
+    shadow_d_sigma_df0: np.ndarray | None = None
+    if shadow_est is not None:
+        shadow_est.seed_initial_smile(paths.strikes, q0.res_vols)
+        shadow_d_sigma_df0 = shadow_est.predict_d_sigma_df(
+            paths.forwards[:, 0], paths.strikes, q0.res_vols
+        )
+
     du0 = compute_delta_hedge(
         policy=policy,
         step=0,
@@ -246,6 +267,7 @@ def run_simulation(
         chain=chain_t,
         p_stress=est.p_stress,
         rate=paths.rate,
+        shadow_d_sigma_df=shadow_d_sigma_df0,
     )
     tx0 = policy.tx_cost_rate * np.abs(du0) * paths.forwards[:, 0]
     und_pos += du0
@@ -263,6 +285,14 @@ def run_simulation(
         tr_vega[0] = float(np.sum(opt_pos[0] * chain_t.vega[0]))
         tr_pnl[0] = float(cash[0] + cash_comp[0] + np.sum(opt_pos[0] * chain_t.price[0]))
         tr_hedge[0] = float(du0[0])
+        if shadow_est is not None and shadow_d_sigma_df0 is not None:
+            assert tr_shadow_beta is not None and tr_shadow_slide is not None and tr_net_shadow_delta is not None
+            tr_shadow_beta[0] = float(shadow_est.beta_level[0])
+            tr_shadow_slide[0] = float(shadow_est.lambda_slide[0])
+            ds0_both = np.concatenate([shadow_d_sigma_df0[0], shadow_d_sigma_df0[0]])
+            tr_net_shadow_delta[0] = float(
+                np.sum(opt_pos[0] * (chain_t.delta[0] + chain_t.vega[0] * ds0_both)) + und_pos[0]
+            )
 
     # Main time loop: evolve t -> t+1
     for t in range(m):
@@ -394,6 +424,17 @@ def run_simulation(
                 lot_size=flow_cfg.lot_size,
             )
 
+            shadow_d_sigma_df: np.ndarray | None = None
+            if shadow_est is not None:
+                shadow_est.update(
+                    log_ret=log_ret,
+                    strikes=paths.strikes,
+                    res_vols=q_dec.res_vols,
+                )
+                shadow_d_sigma_df = shadow_est.predict_d_sigma_df(
+                    f_next, paths.strikes, q_dec.res_vols
+                )
+
             du = compute_delta_hedge(
                 policy=policy,
                 step=t + 1,
@@ -405,6 +446,7 @@ def run_simulation(
                 chain=chain_next,
                 p_stress=est.p_stress,
                 rate=paths.rate,
+                shadow_d_sigma_df=shadow_d_sigma_df,
             )
             tx = policy.tx_cost_rate * np.abs(du) * f_next
             und_pos += du
@@ -418,6 +460,14 @@ def run_simulation(
         else:
             cur_spread_mult = tr_spread_mult[t] if record_trace else 1.0
             cur_du0 = 0.0
+            shadow_d_sigma_df = None
+            if shadow_est is not None:
+                shadow_est.update(
+                    log_ret=log_ret,
+                    strikes=paths.strikes,
+                    res_vols=vols_next,
+                )
+                shadow_d_sigma_df = shadow_est.predict_d_sigma_df(f_next, paths.strikes, vols_next)
 
         # Track peak risk utilization
         port_vega_now = np.sum(opt_pos * chain_next.vega, axis=1)
@@ -435,6 +485,14 @@ def run_simulation(
             tr_vega[t + 1] = float(port_vega_now[0])
             tr_pnl[t + 1] = float(cash[0] + cash_comp[0] + np.sum(opt_pos[0] * chain_next.price[0]))
             tr_hedge[t + 1] = cur_du0
+            if shadow_est is not None and shadow_d_sigma_df is not None:
+                assert tr_shadow_beta is not None and tr_shadow_slide is not None and tr_net_shadow_delta is not None
+                tr_shadow_beta[t + 1] = float(shadow_est.beta_level[0])
+                tr_shadow_slide[t + 1] = float(shadow_est.lambda_slide[0])
+                ds_both = np.concatenate([shadow_d_sigma_df[0], shadow_d_sigma_df[0]])
+                tr_net_shadow_delta[t + 1] = float(
+                    np.sum(opt_pos[0] * (chain_next.delta[0] + chain_next.vega[0] * ds_both)) + und_pos[0]
+                )
 
         chain_t = chain_next
 
@@ -470,6 +528,9 @@ def run_simulation(
             port_vega=tr_vega,
             cum_pnl=tr_pnl,
             hedge_trades=tr_hedge,
+            shadow_beta_level=tr_shadow_beta,
+            shadow_lambda_slide=tr_shadow_slide,
+            net_shadow_delta=tr_net_shadow_delta,
         )
         if record_trace
         else None

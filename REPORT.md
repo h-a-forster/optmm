@@ -8,12 +8,14 @@
 
 Options market making differs fundamentally from linear spot/futures market making: a desk quoting Calls and Puts across 5–9 strikes simultaneously must enforce cross-strike and put-call parity no-arbitrage, manage nonlinear second-order convexity (**Gamma**, **Vega**, **Vanna**, **Volga**), hedge discrete underlying delta under proportional transaction costs, and defend against informed volatility and jump counterparties.
 
-Using a vectorized Black-76 multi-strike simulation engine (`optmm`) verified against analytical finite-difference Greeks (`< 1e-8`), zero static/quote-level conversion-reversal, vertical, or butterfly arbitrage across **100% of paths and steps** (`arb_violations == 0`), and an **exact P&L conservation law** (`< 1e-12` at normalized scale and `< 1e-14 × F₀` on BTC/ETH across 100% of simulated paths), we evaluate four policies across four reproducible experiments ($N = 1000$ Monte Carlo paths per configuration; $N = 500$ live replay paths) anchored to real 2026-11-25 Deribit BTC and ETH option books:
+Using a vectorized Black-76 multi-strike simulation engine (`optmm`) verified against analytical finite-difference Greeks (`< 1e-8`), zero static/quote-level conversion-reversal, vertical, butterfly, or two-expiry calendar arbitrage across **100% of paths and steps** (`arb_violations == 0`, `calendar_arb_violations == 0`), and an **exact P&L conservation law** (`< 1e-12` at normalized scale and `< 1e-14 × F₀` on BTC/ETH across 100% of simulated paths), we evaluate quoting, hedging, Shadow Delta, and cross-expiry policies across six reproducible experiments ($N = 1000$ Monte Carlo paths per configuration; $N = 500$ live replay paths) anchored to real 2026-11-25 Deribit BTC and ETH option books:
 
 1. **Hidden Gamma Trap (Exp 1):** In calm volatility regimes, naive static-spread quoting appears profitable (`+$23.14` fixed-interval mean P&L), masking structural short-gamma exposure. Under stochastic vol-jump stress, naive **Unhedged** 5% CVaR collapses to **`-$276.70`** (Sharpe `+0.19`) and **Fixed-Interval** hedging suffers **`-$26.34`** mean Gamma bleed (`5% CVaR = -$42.83`, Sharpe `+0.82`). The **Full Desk** policy (decoupled dual-channel causal Bayesian filter + spread-relative inventory skew + regime-adaptive Whalley-Wilmott band + hard vega/gamma limits) stays actively quoting (**89.6%** calm / **43.9%** vol-jump fill retention), raises Sharpe to **`+8.45`** in calm regimes (`100.0%` win rate) and **`+3.77`** in vol-jump stress (`99.7%` win rate, **4.6×** fixed-interval), and turns vol-jump 5% CVaR positive (**`+$4.93`** vs. `-$42.83`).
 2. **Hedging-Band vs. Transaction-Cost Pareto Frontier (Exp 2):** Sweeping underlying hedge costs from `0` to `10 bps`, continuous 1-step delta hedging turns deeply unprofitable (`-$10.13` mean P&L at `10 bps`, paying `$18.36` in hedge drag). **Whalley-Wilmott (1997)** boundary hedging cuts hedge transaction costs by **80.4% at 4 bps** (`$1.44` vs. `$7.34`) and **84.6% at 10 bps** (`$2.83` vs. `$18.36`, preserving `+$4.45` mean P&L), strictly dominating tight fixed-interval schedules (`k = 1..8`) on the pure hedging tracking-error Pareto frontier (`Std(Δ + Tx)` vs. `Mean(Δ + Tx)`), while **Full Desk** cuts total P&L standard deviation by **5.6×** (`$14.56` vs. `$81.87`).
 3. **Informed Vol-Flow Adverse Selection & the Vol-Crush Whipsaw (Exp 3):** Sweeping informed vol/jump counterparty share $\alpha \in [0, 0.50]$ uncovers a non-obvious microstructure failure mode: static inventory-skewing without a toxicity filter (**Full Desk No-Bayes**) suffers a **vol-crush whipsaw** under mean-reverting volatility—buying back short vega near volatility peaks right before informed sellers crush IV—driving mean P&L to **`-$61.52`** at $\alpha = 50\%$. Adding the strictly causal **dual-channel Bayesian estimator** (`p_regime` return-HMM + `p_toxic` delta-hedged markout & lot-invariant vega-imbalance filter) recovers **`+$30.08`** (**48.9%** of the `No-Bayes` loss, `-$31.44` vs. `-$61.52`, with the lowest toxic fill share `38.9%` while keeping `56%` of baseline fill volume) and cuts 5% CVaR by **2.5×** vs. fixed-interval (`-$92.0` vs. `-$228.0`).
 4. **Real Deribit 2026-11-25 BTC & ETH Smile Replay & Stress Calibration (Exp 4):** Calibrated read-only to live 1-second BTC and ETH option books (`06:55–08:05 UTC`, using liquid OTM-anchored parity half-spreads and strictly causal $t=0$ estimator parameters with zero lookahead into the minute-42 flash crash where 70-minute realized volatility hit `66.8%` vs. `52.7%` ATM IV on BTC and `87.8%` vs. `65.3%` on ETH), **Whalley-Wilmott** cuts live replay hedge costs by **84.8%** (`-$165.7` vs. `-$1,089.2` on BTC) and **Full Desk** achieves **`+8.06` Sharpe** on BTC live replay (`+$3,735.8` mean P&L, `68.5%` fill retention). Over Deribit-calibrated 48-hour stress Monte Carlo, **Full Desk** delivers **5.2× higher Sharpe on BTC** (`+1.24` vs. `+0.24`, cutting 5% CVaR **14.3×** from `-$92,143.9` to `-$6,428.3` at `74.3%` fill retention) and **3.6× higher Sharpe on ETH** (`+0.35` vs. `+0.10`, cutting 5% CVaR **6.2×** from `-$3,349.6` to `-$542.1` at `71.8%` fill retention).
+5. **Sticky-Delta vs. Sticky-Strike Strictly Causal Shadow Delta Hedging (Exp 5):** Under correlated spot-vol leverage ($\rho \in \{0, -0.4, -0.7\}$), a strictly causal Shadow Delta hedger $\Delta_{\text{shadow}} = \Delta_{\text{BS}} + \mathcal{V} (d\sigma_{\text{imp}}/dF)$—identifying sticky-delta vs. sticky-strike slide ($\hat{\lambda}_{\text{slide}} \in [0, 1]$) from cross-strike quoted smile slopes and parallel spot-vol leverage ($\hat{\beta}_{\text{ATM}}$) via causal ridge-regularized RLS with zero lookahead—cuts spot-vol hedging tracking error `Std(Δ + Vega + Tx)` by **`26.5%`** (fixed-interval) and **`20.0%`** (Whalley-Wilmott) under sticky-strike at $\rho = -0.7$ (improving 5% CVaR by **`+$13.09`** and **`+$18.86`**), **`8.4%`** / **`7.5%`** under SABR-calibrated sticky-delta at $\rho = -0.7$ (driving both regimes to the identical orthogonal vol-of-vol floor `~$22.7`), and **`36.5%`** / **`22.2%`** under pure sticky-delta smile slide ($\rho = 0, b_1 = -0.65$, flipping fixed-interval 5% CVaR from `-$11.85` to **`+$2.24`**), with `max_cons_err <= 1.28e-13` and `arb_violations == 0`.
+6. **Two-Expiry Calendar Book (7d Front + 30d Back) & Cross-Expiry Gamma/Vega Hedging (Exp 6):** Extending the engine to a 2-expiry book enforcing both single-slice no-arbitrage and strict calendar total-variance monotonicity $w(k, T_{\text{back}}) \ge w(k, T_{\text{front}})$ across **100% of paths and steps** (`single_slice_arb_violations == 0`, `calendar_arb_violations == 0`, global $\min(w_2 - w_1) = 1.76 \times 10^{-2} > 0$), hedging dangerous short front-month gamma/vega with back-month 30d ATM straddles (paying realistic `$11.10` back-month half-spreads at the optimal `6×` threshold) slashes front-month Gamma bleed by **94.5%** (`-$1.73` vs. `-$31.66`), cuts P&L volatility by **2.3×** (`$11.47` vs. `$26.77`), raises Sharpe **3.2×** (`+2.19` vs. `+0.69`), and flips 5% CVaR from **`-$53.91`** positive to **`+$4.62`**. Combining cross-expiry hedging with Full Desk Bayesian quoting achieves **`+3.82` Sharpe**, **`+$5.89` 5% CVaR**, and **`99.8%` win rate** while spending only **`$1.22`** in back-month option spreads (`max_cons_err <= 2.04e-13`).
 
 ---
 
@@ -153,7 +155,66 @@ Across 100% of paths in Experiments 1–3 ($F_0 = 100$), the maximum conservatio
 
 ---
 
-## 6. Reproducibility
+## 6. Experiment 5: Sticky-Delta vs. Sticky-Strike Strictly Causal Shadow Delta Hedging
+
+- **Configuration:** 9 strikes (`88..112`, $F_0 = 100$, $T_0 = 14\text{d}$), 192 steps (48h of 15-min bars), $N = 1000$ paths per cell, `c_tx = 2 bps`, persistent Heston stochastic volatility ($\sigma_0 = 0.50, \kappa_v = 5.0, \xi_v = 1.80, \text{iv\_adjust\_speed} = 0.95$), SABR/Heston-consistent skew $b_1(\rho) = \frac{1}{2}\frac{\rho \xi_v}{2\sigma_0}$ ($\{0.00, -0.36, -0.63\}$ for $\rho \in \{0.0, -0.4, -0.7\}$, Bergomi Skew-Stickiness Ratio $\mathcal{R} \approx 2$), plus a pure sticky-delta smile-slide ablation ($\rho = 0.0, b_1 = -0.65$).
+- **Strictly Causal Shadow Delta Estimator (`src/optmm/estimator.py`):** At each step, the desk computes its own quoted smile slope $s_j(t) = \partial \sigma_{\text{res}}(K_j) / \partial \ln K$ via exact 3-point non-uniform Lagrange differentiation (`compute_quoted_smile_slope`), identifies sticky-delta vs. sticky-strike slide ($\hat{\lambda}_{\text{slide}, t} \in [0, 1]$) from past demeaned cross-strike IV changes, estimates parallel spot-vol leverage $\hat{\beta}_{\text{ATM}, t}$ via ridge-regularized causal RLS, and hedges $\Delta_{\text{shadow}}(K_j) = \Delta_{\text{BS}}(K_j) + \mathcal{V}(K_j) \cdot \frac{1}{F_t}(\hat{\beta}_{\text{ATM}, t} - \hat{\lambda}_{\text{slide}, t} s_j(t))$ (exact put-call parity preserved; bit-identical future-mutation causality verified in `tests/test_shadow_and_calendar.py`).
+
+![Experiment 5: Sticky-Delta vs Sticky-Strike Shadow Delta Hedging](results/figures/fig5_shadow_delta.png)
+
+| Smile Regime | $\rho$ ($b_1$) | Hedger | BS Mean / Std | Shadow Mean / Std | BS `Std(Δ+Vega+Tx)` | Shadow `Std(Δ+Vega+Tx)` | Tracking-Err Red. | BS 5% CVaR | Shadow 5% CVaR ($\Delta$) | BS / Shadow SR | Max Cons. Err |
+| :--- | :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Sticky-Delta** | `0.0` (`0.00`) | Fixed-Interval | +27.62 / 31.33 | +27.59 / 31.52 | 31.76 | 31.95 | -0.6% | -38.92 | -39.57 (-0.65) | +0.88 / +0.88 | 1.16e-13 |
+| **Sticky-Delta** | `0.0` (`0.00`) | Whalley-Wilmott | +31.65 / 34.00 | +31.68 / 33.86 | 34.28 | 34.15 | +0.4% | -38.66 | -39.21 (-0.56) | +0.93 / +0.94 | 1.14e-13 |
+| **Sticky-Delta** | `-0.4` (`-0.36`) | Fixed-Interval | +28.60 / 30.74 | +28.34 / 30.18 | 31.06 | 30.50 | +1.8% | -36.41 | -36.18 (+0.23) | +0.93 / +0.94 | 1.14e-13 |
+| **Sticky-Delta** | `-0.4` (`-0.36`) | Whalley-Wilmott | +31.96 / 34.90 | +31.78 / 33.92 | 35.11 | 34.14 | +2.8% | -44.16 | -41.36 (+2.81) | +0.92 / +0.94 | 1.12e-13 |
+| **Sticky-Delta** | `-0.7` (`-0.63`) | Fixed-Interval | +27.61 / 24.70 | +27.60 / 22.52 | 24.96 | **22.85** | **+8.4%** | -25.61 | **-21.27 (+4.34)** | +1.12 / **+1.23** | 1.12e-13 |
+| **Sticky-Delta** | `-0.7` (`-0.63`) | Whalley-Wilmott | +31.64 / 28.70 | +31.47 / 26.50 | 28.89 | **26.73** | **+7.5%** | -36.17 | **-29.31 (+6.87)** | +1.10 / **+1.19** | 1.21e-13 |
+| **Sticky-Strike** | `0.0` (`0.00`) | Fixed-Interval | +28.37 / 32.30 | +28.40 / 32.41 | 32.59 | 32.71 | -0.4% | -46.92 | -47.28 (-0.36) | +0.88 / +0.88 | 1.14e-13 |
+| **Sticky-Strike** | `0.0` (`0.00`) | Whalley-Wilmott | +31.96 / 35.10 | +32.01 / 35.14 | 35.32 | 35.36 | -0.1% | -47.11 | -46.60 (+0.51) | +0.91 / +0.91 | 1.17e-13 |
+| **Sticky-Strike** | `-0.4` (`-0.36`) | Fixed-Interval | +28.49 / 30.97 | +28.04 / 28.64 | 31.47 | **28.99** | **+7.9%** | -37.67 | **-33.08 (+4.58)** | +0.92 / **+0.98** | 1.21e-13 |
+| **Sticky-Strike** | `-0.4` (`-0.36`) | Whalley-Wilmott | +32.17 / 33.69 | +31.83 / 31.89 | 34.07 | **32.17** | **+5.6%** | -40.09 | **-36.48 (+3.61)** | +0.95 / **+1.00** | 1.10e-13 |
+| **Sticky-Strike** | `-0.7` (`-0.63`) | Fixed-Interval | +27.80 / 29.80 | +28.67 / 22.24 | 30.80 | **22.63** | **+26.5%** | -33.95 | **-20.86 (+13.09)** | +0.93 / **+1.29** | 1.28e-13 |
+| **Sticky-Strike** | `-0.7` (`-0.63`) | Whalley-Wilmott | +31.93 / 32.91 | +32.71 / 26.59 | 33.70 | **26.95** | **+20.0%** | -43.37 | **-24.51 (+18.86)** | +0.97 / **+1.23** | 1.14e-13 |
+| **Pure Sticky-Δ** | `0.0` (`-0.65`) | Fixed-Interval | +25.72 / 16.41 | +25.93 / 10.92 | 17.17 | **10.91** | **+36.5%** | -11.85 | **+2.24 (+14.09)** | +1.57 / **+2.37** | 1.21e-13 |
+| **Pure Sticky-Δ** | `0.0` (`-0.65`) | Whalley-Wilmott | +28.00 / 22.52 | +28.35 / 17.85 | 23.07 | **17.94** | **+22.2%** | -29.35 | **-11.84 (+17.51)** | +1.24 / **+1.59** | 1.14e-13 |
+
+**Key takeaway:**
+- **Converging to the Orthogonal Vol-of-Vol Floor:** Under sticky-strike at $\rho = -0.7$, Shadow Delta achieves a **`26.5%`** fixed-interval (`20.0%` WW) spot-vol tracking-error reduction—closely matching the theoretical maximum $1 - \sqrt{1 - \rho^2} = 28.6\%$—and improves 5% CVaR by **`+$13.09`** (fixed) / **`+$18.86`** (WW) with almost zero extra hedge transaction cost (`$3.98` vs. `$3.94`). Under SABR-calibrated sticky-delta ($\mathcal{R} \approx 2$), the smile slide $-b_1 > 0$ naturally cancels half of the ATM leverage $\beta_{\text{ATM}} = 2 b_1 < 0$, so BS Delta starts with lower error (`$24.96` vs. `$30.80`), yet causal Shadow Delta eliminates the remaining correlated component and drives **both** regimes down to the exact same irreducible orthogonal vol floor (`$22.85` and `$22.63`).
+- **Zero Degradation at $\rho = 0$ & Pure Smile-Slide Proof:** When $\rho = 0$ and $b_1 = 0$, Bayesian shrinkage keeps Shadow Delta within `0.6%` of vanilla BS Delta (zero overfitting). When $\rho = 0$ with steep sticky-delta put skew ($b_1 = -0.65$), causal slide identification ($\hat{\lambda}_{\text{slide}} \to 1$ on bar 1) cuts tracking error by **`36.5%`** (fixed) / **`22.2%`** (WW) and flips fixed-interval 5% CVaR positive (**`+$2.24`** vs. `-$11.85`).
+
+---
+
+## 7. Experiment 6: Two-Expiry Calendar Book (7d Front + 30d Back) & Cross-Expiry Gamma/Vega Hedging
+
+- **Configuration:** 2-expiry option book (`T_front = 7d`, `T_back = 30d`) across 7 shared strikes (`88..112`, 28 total contracts), 192 steps (48h of 15-min bars), $N = 1000$ paths under front-expiry `vol_jump` stress (`c_tx = 2 bps`, realistic back-month half-spread `0.90` vol pts vs. `0.45` front, `78% / 22%` front/back customer flow split, `alpha = 0.20`, `uninformed_buy_bias = 0.08`).
+- **Enforced Static + Calendar No-Arbitrage (`src/optmm/calendar.py`):** Every simulated market step and every desk reservation surface enforces single-slice parity/vertical/butterfly convexity on **both** slices AND strict calendar total-variance monotonicity $w(k, T_{\text{back}}) = \sigma_{\text{back}}(k)^2 T_{\text{back}} \ge \sigma_{\text{front}}(k)^2 T_{\text{front}} = w(k, T_{\text{front}})$, yielding **`single_slice_arb_violations == 0`**, **`calendar_arb_violations == 0`**, and global $\min(w_2 - w_1) = 1.76 \times 10^{-2} > 0$ across 100% of paths, steps, and strikes.
+
+![Experiment 6: Two-Expiry Calendar Book and Cross-Expiry Hedging](results/figures/fig6_calendar_hedging.png)
+
+| Policy | Mean P&L | Std | Sharpe | 5% CVaR | Win % | Spread | Gamma | Theta | Vega MTM | Spot TxCost | Back Opt Spread Cost (Lots) | Cal. Arb | Max Cons. Err |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Spot-Delta Only (Fixed) | +14.55 | 17.95 | +0.81 | -33.87 | 83.5% | +27.29 | -31.66 | +23.57 | -1.96 | -3.55 | $0.00 (0.0) | 0 | 2.04e-13 |
+| Spot-Delta Only (WW) | +18.39 | 26.77 | +0.69 | -53.91 | 80.6% | +27.29 | -31.66 | +23.57 | -1.96 | -0.72 | $0.00 (0.0) | 0 | 1.99e-13 |
+| Cal-Hedge Loose (`20×`) | +22.30 | 11.85 | +1.88 | -3.48 | 97.0% | +27.29 | -9.54 | +13.62 | -0.03 | -0.89 | -9.41 (47.4) | 0 | 1.44e-13 |
+| **Cal-Hedge Balanced (`6×`)** | **+25.17** | **11.47** | **+2.19** | **+4.62** | **99.4%** | +27.29 | **-1.73** | +10.16 | +0.70 | -1.45 | **-11.10 (55.7)** | 0 | 1.71e-13 |
+| Cal-Hedge Tight (`2×`) | +25.93 | 12.36 | +2.10 | +4.92 | 99.3% | +27.29 | +0.72 | +9.06 | +0.94 | -1.78 | -11.59 (58.1) | 0 | 1.72e-13 |
+| **Cal Full Desk (Bayes+Cal)** | +14.45 | **3.79** | **+3.82** | **+5.89** | **99.8%** | +16.90 | **-1.19** | +0.96 | -0.14 | -0.93 | **-1.22 (6.1)** | 0 | 5.51e-14 |
+
+**Exact Spread-Cost vs. Tail-CVaR Frontier (Whalley-Wilmott Base):**
+
+| Trigger Threshold ($\times \Gamma_{\text{front, ATM}}$) | Spot-Only | `45×` | `30×` | `20×` | `12×` | **`6×` (Opt)** | `3×` | `1.5×` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Back-Month Spread Cost Paid (USD) | $0.00 | $6.49 | $8.23 | $9.41 | $10.38 | **$11.10** | $11.46 | $11.62 |
+| Mean Cross-Hedge Trades (Lots) | 0.0 (0.0) | 2.1 (32.8) | 3.8 (41.5) | 6.1 (47.4) | 10.2 (52.1) | **18.6 (55.7)** | 30.1 (57.4) | 41.9 (58.3) |
+| **5% CVaR (USD)** | **-53.91** | -24.46 | -12.68 | -3.48 | +1.79 | **+4.62** | +4.98 | +4.88 |
+| **Session Sharpe** | **+0.69** | +1.10 | +1.48 | +1.88 | +2.12 | **+2.19** | +2.14 | +2.09 |
+
+**Key takeaway:** Underlying futures carry zero Gamma and zero Vega, leaving spot-delta-only desks exposed to **`-$31.66`** mean Gamma bleed and **`-$53.91`** 5% CVaR under 7-day vol-jump stress. Crossing the back-month 30d ATM straddle when net short Gamma/Vega breaches `6×` pays **`$11.10`** in realistic back-month option half-spreads, slashes Gamma bleed by **94.5%** (`-$1.73` vs. `-$31.66`), flips 5% CVaR from `-$53.91` positive to **`+$4.62`**, and raises Sharpe **3.2×** (`+2.19` vs. `+0.69`). Tightening further (`3×` / `1.5×`) illustrates the genuine institutional tradeoff: back-month spread cost rises to `$11.46–$11.62` and excess long back-month Vega increases P&L Std (`11.47` -> `12.45`), reducing Sharpe back down to `+2.09`. Pairing cross-expiry hedging with Full Desk Bayesian quoting achieves **`+3.82` Sharpe**, **`+$5.89` 5% CVaR**, and **`99.8%` win rate** while spending only **`$1.22`** in back-month spreads (`6.1` straddles).
+
+---
+
+## 8. Reproducibility
 
 ```powershell
 uv sync --python 3.12
@@ -162,4 +223,4 @@ uv run ruff check src tests scripts
 uv run python scripts/run_experiments.py --output-dir results --n-paths 1000 --n-replay 500
 ```
 
-All Monte Carlo seeds (`101`, `202`, `303`, `404`) and the bundled calibrated Deribit snapshot (`data/deribit_2026_11_25_calibration.json`) are deterministic and self-contained.
+All Monte Carlo seeds (`101`, `202`, `303`, `404`, `505`, `606`) and the bundled calibrated Deribit snapshot (`data/deribit_2026_11_25_calibration.json`) are deterministic and self-contained.

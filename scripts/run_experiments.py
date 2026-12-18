@@ -1,4 +1,4 @@
-"""CLI runner to execute Experiments 1-4 and render 300 DPI figures."""
+"""CLI runner to execute Experiments 1-6 and render 300 DPI figures."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from optmm.plotting import render_all_figures
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run optmm Monte Carlo experiments and generate figures.")
     parser.add_argument("--output-dir", type=Path, default=Path("results"), help="Output directory for JSON and figures")
-    parser.add_argument("--n-paths", type=int, default=1000, help="Number of Monte Carlo paths for Exps 1-3 & 4B")
+    parser.add_argument("--n-paths", type=int, default=1000, help="Number of Monte Carlo paths for Exps 1-3, 4B, 5, 6")
     parser.add_argument("--n-replay", type=int, default=500, help="Number of flow paths for Exp 4A live replay")
     args = parser.parse_args()
 
@@ -22,6 +22,8 @@ def main() -> None:
         n_exp3=args.n_paths,
         n_exp4_replay=args.n_replay,
         n_exp4_mc=args.n_paths,
+        n_exp5=args.n_paths,
+        n_exp6=args.n_paths,
     )
 
     results = run_all_experiments(output_dir=args.output_dir, scale=scale)
