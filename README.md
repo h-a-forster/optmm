@@ -8,6 +8,19 @@
 - **Shadow Delta:** Adjusting hedges for how the volatility curve moves with spot price cuts hedging error by up to **36.5%**.
 - **Calendar hedging:** Hedging risky 7-day short options with calmer 30-day options cuts crash gamma losses by **94.5%**.
 
+<details>
+<summary>Key terms (plain English)</summary>
+
+- **Bid-ask spread:** The gap between the price a market maker buys at (bid) and sells at (ask) — the small fee earned for providing liquidity.
+- **Delta (Δ) & Delta hedging:** How much an option's price moves when the underlying asset moves by $1. Delta hedging trades the underlying asset to cancel that directional exposure.
+- **Gamma (Γ) / Short gamma:** How fast your Delta changes when the market moves. Being "short gamma" means big sudden price jumps accelerate your losses faster than you can hedge.
+- **Vega (𝒱):** Sensitivity to changes in implied volatility (how much the market expects prices to swing).
+- **Put-call parity:** An exact no-arbitrage pricing link between a call option, a put option at the same strike, and the underlying asset.
+- **Shadow Delta:** Adjusting standard Black-Scholes delta for how the volatility smile itself shifts when the underlying price moves.
+- **5% CVaR (Expected Shortfall):** The average loss on the worst 5% of simulated days — a measure of crash/tail risk.
+
+</details>
+
 ---
 
 ## Technical Overview
