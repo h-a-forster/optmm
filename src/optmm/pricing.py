@@ -599,12 +599,19 @@ def count_calendar_no_arbitrage_violations(
 ) -> int:
     """Vectorized verification of calendar total-variance and mid/quote no-arbitrage across ALL paths.
 
+    Assumes both expiries share the same underlying forward $F(T_1) = F(T_2) = F$ (futures-option
+    / zero-basis convention), so fixed strike $K$ coincides with fixed log-moneyness $k = \\ln(K/F)$.
+
     Checks on every path and every strike K:
     1. Total implied variance monotonicity: ``w(K, T_back) >= w(K, T_front) - tol``.
     2. Forward-value mid monotonicity: ``exp(r*T_back) * V_mid(K, T_back) >= exp(r*T_front) * V_mid(K, T_front) - tol``.
     3. Forward-value quote calendar no-arb (when bid/ask provided):
-       ``exp(r*T_front) * V_bid(K, T_front) <= exp(r*T_back) * V_ask(K, T_back) + tol``.
+       ``exp(r*T_front) * V_bid(K, T_front) <= exp(r*T_back) * V_ask(K, T_back) + tol``,
+       plus non-crossed quote checks for each provided slice.
     """
+    if ttm_back <= ttm_front:
+        raise ValueError(f"Expected ttm_back ({ttm_back}) > ttm_front ({ttm_front})")
+
     _ = strikes  # kept for signature symmetry with count_chain_no_arbitrage_violations
     f = np.asarray(forwards, dtype=np.float64)
     eff_tol = (tol * np.maximum(1.0, np.abs(f) / 100.0))[:, np.newaxis]
@@ -619,9 +626,9 @@ def count_calendar_no_arbitrage_violations(
 
     if bid_front is not None and ask_back is not None:
         bad |= np.any(inv_disc_f * bid_front > inv_disc_b * ask_back + eff_tol, axis=1)
-    if ask_front is not None and bid_back is not None:
-        # Also verify non-crossed quotes individually (caught by single-slice too)
-        bad |= np.any(bid_front > ask_front + eff_tol, axis=1) if bid_front is not None else False
-        bad |= np.any(bid_back > ask_back + eff_tol, axis=1) if ask_back is not None else False
+    if bid_front is not None and ask_front is not None:
+        bad |= np.any(bid_front > ask_front + eff_tol, axis=1)
+    if bid_back is not None and ask_back is not None:
+        bad |= np.any(bid_back > ask_back + eff_tol, axis=1)
 
     return int(np.sum(bad))

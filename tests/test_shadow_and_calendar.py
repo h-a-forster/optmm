@@ -380,3 +380,161 @@ def test_calendar_book_strict_causality_no_future_leakage() -> None:
         assert r1.straddle_hedge_trace is not None and r2.straddle_hedge_trace is not None
         assert np.array_equal(r1.cum_pnl_trace[: t_cut + 1], r2.cum_pnl_trace[: t_cut + 1])
         assert np.array_equal(r1.straddle_hedge_trace[: t_cut + 1], r2.straddle_hedge_trace[: t_cut + 1])
+
+
+def test_shadow_delta_midpoint_slope_exact_on_large_sticky_delta_jump() -> None:
+    """Midpoint slope cancels quadratic b2*r^2 curvature bias identically on large sticky-delta jumps."""
+    strikes = default_strikes(100.0, n_strikes=9, span_pct=0.12)
+    f0 = np.array([100.0])
+    f1 = np.array([85.0])  # -15% crash jump with ZERO ATM IV shift
+    v0 = smile_iv(strikes, f0, atm_iv=0.50, skew_b1=-0.60, curv_b2=2.50, min_iv=0.01, max_iv=5.0)
+    v1 = smile_iv(strikes, f1, atm_iv=0.50, skew_b1=-0.60, curv_b2=2.50, min_iv=0.01, max_iv=5.0)
+
+    est = ShadowDeltaEstimator(n_paths=1, dt_years=(15.0 / 60.0) / (24.0 * 365.0))
+    est.seed_initial_smile(strikes, v0)
+    est.update(np.log(f1 / f0), strikes, v1)
+
+    assert abs(float(est.lambda_slide[0]) - 1.0) < 1e-12
+    assert abs(float(est.beta_level[0])) < 1e-12
+
+
+def test_shadow_delta_positive_rho_and_full_desk_no_inventory_contamination() -> None:
+    """Shadow Delta handles positive rho=+0.7 cleanly and is immune to full_desk inventory skewing."""
+    strikes = default_strikes(100.0, n_strikes=9, span_pct=0.12)
+    cfg_pos = MarketConfig(
+        strikes=strikes,
+        f0=100.0,
+        ttm0=14.0 / 365.0,
+        n_steps=140,
+        regime_mode="calm",
+        sigma_calm=0.50,
+        kappa_v=5.0,
+        xi_v=1.80,
+        rho_sv=0.7,
+        iv_adjust_speed=0.95,
+        skew_b1=0.63,
+        curv_b2=2.0,
+        smile_dynamics="sticky_strike",
+    )
+    paths_pos = simulate_market_paths(cfg_pos, n_paths=64, seed=818)
+    flow = FlowConfig(alpha_informed=0.05, uninformed_buy_bias=0.08)
+    r_bs = run_simulation(paths_pos, PolicyConfig(name="fixed_interval", use_shadow_delta=False), flow, seed=819)
+    r_sh = run_simulation(paths_pos, PolicyConfig(name="fixed_interval", use_shadow_delta=True), flow, seed=819, record_trace=True)
+    assert r_sh.trace is not None and r_sh.trace.shadow_beta_level is not None
+    assert float(r_sh.trace.shadow_beta_level[-1]) > 0.70
+    assert r_sh.summary_metrics()["std_delta_vega_tx"] < r_bs.summary_metrics()["std_delta_vega_tx"]
+
+    # full_desk inventory skew must NOT contaminate ShadowDeltaEstimator parameters
+    r_fd_active = run_simulation(
+        paths_pos, PolicyConfig(name="full_desk", use_shadow_delta=True), FlowConfig(alpha_informed=0.20), seed=820, record_trace=True
+    )
+    r_fd_zero = run_simulation(
+        paths_pos, PolicyConfig(name="full_desk", use_shadow_delta=True), FlowConfig(base_arrival_rate=0.0, alpha_informed=0.0), seed=820, record_trace=True
+    )
+    assert r_fd_active.trace is not None and r_fd_zero.trace is not None
+    assert r_fd_active.trace.shadow_beta_level is not None and r_fd_zero.trace.shadow_beta_level is not None
+    assert r_fd_active.trace.shadow_lambda_slide is not None and r_fd_zero.trace.shadow_lambda_slide is not None
+    assert np.array_equal(r_fd_active.trace.shadow_beta_level, r_fd_zero.trace.shadow_beta_level)
+    assert np.array_equal(r_fd_active.trace.shadow_lambda_slide, r_fd_zero.trace.shadow_lambda_slide)
+
+
+def test_calendar_hedge_long_side_zero_oscillation_under_customer_selling() -> None:
+    """hedge_long_side=True must not ping-pong churn under customer buying OR customer selling."""
+    strikes = default_strikes(100.0, 7, 0.12)
+    cfg = CalendarMarketConfig(
+        strikes=strikes,
+        ttm_front0=7.0 / 365.0,
+        ttm_back0=30.0 / 365.0,
+        n_steps=192,
+        regime_mode="vol_jump",
+        back_spread_vol_pts=0.0090,
+    )
+    paths = simulate_calendar_market_paths(cfg, n_paths=48, seed=606)
+    cp_long = CalendarPolicyConfig(
+        label="cal_both",
+        base_policy=PolicyConfig(name="whalley_wilmott", hedge_tx_cost_bps=2.0),
+        enable_calendar_hedge=True,
+        gamma_hedge_thresh_mult=6.0,
+        vega_hedge_thresh_mult=7.5,
+        hedge_long_side=True,
+    )
+
+    r_buy = run_calendar_simulation(paths, cp_long, FlowConfig(alpha_informed=0.20, uninformed_buy_bias=0.08), seed=700)
+    r_sell = run_calendar_simulation(paths, cp_long, FlowConfig(alpha_informed=0.20, uninformed_buy_bias=-0.10), seed=700)
+
+    assert r_buy.summary_metrics()["mean_back_straddle_lots"] < 80.0
+    assert r_buy.summary_metrics()["mean_pnl"] > 15.0
+    assert r_sell.summary_metrics()["mean_back_straddle_lots"] < 50.0
+    assert r_sell.summary_metrics()["mean_pnl"] > 10.0
+
+    # Under regime_switch with customer selling, hedge_long_side=True genuinely cuts long-vol tail CVaR
+    cfg_rs = CalendarMarketConfig(
+        strikes=strikes,
+        ttm_front0=7.0 / 365.0,
+        ttm_back0=30.0 / 365.0,
+        n_steps=192,
+        regime_mode="regime_switch",
+        back_spread_vol_pts=0.0090,
+    )
+    paths_rs = simulate_calendar_market_paths(cfg_rs, n_paths=64, seed=606)
+    fl_sell = FlowConfig(alpha_informed=0.20, uninformed_buy_bias=-0.10)
+    r_rs_short = run_calendar_simulation(
+        paths_rs,
+        CalendarPolicyConfig(
+            label="short_only",
+            base_policy=PolicyConfig(name="whalley_wilmott", hedge_tx_cost_bps=2.0),
+            enable_calendar_hedge=True,
+            gamma_hedge_thresh_mult=6.0,
+            vega_hedge_thresh_mult=7.5,
+            hedge_long_side=False,
+        ),
+        fl_sell,
+        seed=700,
+    )
+    r_rs_both = run_calendar_simulation(paths_rs, cp_long, fl_sell, seed=700)
+    assert r_rs_both.summary_metrics()["cvar05_pnl"] > r_rs_short.summary_metrics()["cvar05_pnl"]
+
+
+def test_calendar_near_expiry_and_crossed_quote_validation() -> None:
+    """Near-expiry front slice (T1->0) preserves <1e-12 conservation & 0 arb; validator catches partial crossed quotes."""
+    strikes = default_strikes(100.0, 7, 0.12)
+    cfg = CalendarMarketConfig(
+        strikes=strikes,
+        ttm_front0=1.0 / 365.0,  # Clamps near expiry mid-session
+        ttm_back0=30.0 / 365.0,
+        n_steps=120,
+        rate=0.05,
+        regime_mode="vol_jump",
+    )
+    paths = simulate_calendar_market_paths(cfg, n_paths=16, seed=656)
+    cp = CalendarPolicyConfig(
+        label="near_exp",
+        base_policy=PolicyConfig(name="full_desk", hedge_tx_cost_bps=2.0),
+        enable_calendar_hedge=True,
+        gamma_hedge_thresh_mult=6.0,
+        vega_hedge_thresh_mult=7.5,
+    )
+    res = run_calendar_simulation(paths, cp, FlowConfig(alpha_informed=0.20), seed=757, verify_no_arb=True)
+    assert res.attribution.max_conservation_error < 1e-12
+    assert res.single_slice_arb_violations == 0
+    assert res.calendar_arb_violations == 0
+
+    # Validator catches crossed front quotes even when bid_back is None, and rejects ttm_back <= ttm_front
+    f = np.array([100.0])
+    vf = np.full((1, 7), 0.50)
+    vb = np.full((1, 7), 0.50)
+    ch_f = price_full_chain(f, strikes, 7.0 / 365.0, vf, rate=0.05)
+    ch_b = price_full_chain(f, strikes, 30.0 / 365.0, vb, rate=0.05)
+    crossed_bid_f = ch_f.price + 0.50
+    ask_f = ch_f.price + 0.10
+    assert (
+        count_calendar_no_arbitrage_violations(
+            strikes, f, 7.0 / 365.0, 30.0 / 365.0, vf, vb, ch_f.price, ch_b.price,
+            bid_front=crossed_bid_f, ask_front=ask_f, bid_back=None, ask_back=ch_b.price + 1.0, rate=0.05,
+        )
+        == 1
+    )
+    with pytest.raises(ValueError):
+        count_calendar_no_arbitrage_violations(
+            strikes, f, 30.0 / 365.0, 7.0 / 365.0, vf, vb, ch_f.price, ch_b.price, rate=0.05
+        )

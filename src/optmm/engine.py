@@ -251,9 +251,10 @@ def run_simulation(
 
     shadow_d_sigma_df0: np.ndarray | None = None
     if shadow_est is not None:
-        shadow_est.seed_initial_smile(paths.strikes, q0.res_vols)
+        # Feed strictly causal fair mid smile (never inventory-skewed reservation vols)
+        shadow_est.seed_initial_smile(paths.strikes, paths.strike_vols[:, 0, :])
         shadow_d_sigma_df0 = shadow_est.predict_d_sigma_df(
-            paths.forwards[:, 0], paths.strikes, q0.res_vols
+            paths.forwards[:, 0], paths.strikes, paths.strike_vols[:, 0, :]
         )
 
     du0 = compute_delta_hedge(
@@ -429,10 +430,10 @@ def run_simulation(
                 shadow_est.update(
                     log_ret=log_ret,
                     strikes=paths.strikes,
-                    res_vols=q_dec.res_vols,
+                    res_vols=vols_next,
                 )
                 shadow_d_sigma_df = shadow_est.predict_d_sigma_df(
-                    f_next, paths.strikes, q_dec.res_vols
+                    f_next, paths.strikes, vols_next
                 )
 
             du = compute_delta_hedge(

@@ -73,7 +73,7 @@ optmm/
 ├── tests/
 │   ├── test_pricing.py                       # 117 tests: Greeks (<1e-8 vs FD), PDE, parity, IV, smile no-arb
 │   ├── test_engine_and_invariants.py         # 22 tests: P&L conservation, r!=0 financing, zero-arb, causality
-│   ├── test_shadow_and_calendar.py           # 23 tests: Shadow Delta & 2-expiry calendar invariants & causality
+│   ├── test_shadow_and_calendar.py           # 27 tests: Shadow Delta & 2-expiry calendar invariants & causality
 │   └── test_experiments_smoke.py             # End-to-end smoke test of all 6 experiments & figures
 ├── REPORT.md                                 # Complete empirical report with tables & figures
 ├── AGENTS.md                                 # Verification commands & core invariants

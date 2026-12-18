@@ -527,9 +527,17 @@ def _compute_calendar_quotes(
         hs_ask_b = np.maximum(q_b.ask - res_ch_b_old.price, 0.0)
         bid_b = np.maximum(res_ch_b_new.price - hs_bid_b, 0.0)
         ask_b = res_ch_b_new.price + hs_ask_b
+        bid_f, ask_f = q_f.bid, q_f.ask
+        if not np.array_equal(res_f_clean, q_f.res_vols):
+            res_ch_f_old = price_full_chain(forward, strikes, ttm_front, q_f.res_vols, rate=rate)
+            res_ch_f_new = price_full_chain(forward, strikes, ttm_front, res_f_clean, rate=rate)
+            hs_bid_f = np.maximum(res_ch_f_old.price - q_f.bid, 0.0)
+            hs_ask_f = np.maximum(q_f.ask - res_ch_f_old.price, 0.0)
+            bid_f = np.maximum(res_ch_f_new.price - hs_bid_f, 0.0)
+            ask_f = res_ch_f_new.price + hs_ask_f
         return (
-            q_f.bid,
-            q_f.ask,
+            bid_f,
+            ask_f,
             q_f.bid_enabled,
             q_f.ask_enabled,
             res_f_clean,
@@ -601,20 +609,20 @@ def _execute_back_straddle_hedge(
     q_straddle = np.clip(np.maximum(q_buy_g, q_buy_v), 0.0, cal_policy.max_straddle_lots_per_step)
 
     if cal_policy.hedge_long_side:
-        # Only sell back straddles when BOTH Gamma and Vega are non-negative, preventing
-        # gamma-vs-vega oscillation churn when hedging short front Gamma with back straddles.
-        can_sell = (port_gamma > 0.0) & (port_vega > 0.0)
-        q_sell_g = np.where(
-            can_sell & (port_gamma > gamma_thresh),
+        # Sell back straddles ONLY when BOTH Gamma and Vega exceed their positive thresholds,
+        # and size via min(gamma_excess, vega_excess) so post-trade BOTH Gamma >= g_target > 0
+        # and Vega >= v_target > 0. This guarantees full hysteresis separation from the short-side
+        # buy trigger and provably eliminates gamma-vs-vega ping-pong oscillation.
+        can_sell = (port_gamma > gamma_thresh) & (port_vega > vega_thresh)
+        q_sell_raw = np.minimum(
             (port_gamma - g_target) / np.maximum(straddle_gamma, 1e-12),
-            0.0,
-        )
-        q_sell_v = np.where(
-            can_sell & (port_vega > vega_thresh),
             (port_vega - v_target) / np.maximum(straddle_vega, 1e-12),
+        )
+        q_sell = np.where(
+            can_sell,
+            np.clip(q_sell_raw, 0.0, cal_policy.max_straddle_lots_per_step),
             0.0,
         )
-        q_sell = np.clip(np.maximum(q_sell_g, q_sell_v), 0.0, cal_policy.max_straddle_lots_per_step)
         q_straddle = np.where(q_straddle > 0.0, q_straddle, -q_sell)
 
     active = np.abs(q_straddle) > 1e-12
@@ -861,7 +869,7 @@ def run_calendar_simulation(
         )
 
         # Cross-expiry Gamma/Vega hedge via back-month ATM straddle (paying realistic back half-spread)
-        trade_cash_h, opt_hc_step, q_str = _execute_back_straddle_hedge(
+        trade_cash_h, _, q_str = _execute_back_straddle_hedge(
             cal_policy=cal_policy,
             forward=f_cur,
             strikes=paths.strikes,

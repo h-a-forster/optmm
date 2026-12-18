@@ -241,11 +241,14 @@ class ShadowDeltaEstimator:
         if self._prev_res_vols is not None and self._prev_slope is not None:
             d_vols = res_vols - self._prev_res_vols  # (N, K)
             mean_d_vol = np.mean(d_vols, axis=1)  # (N,)
-            mean_prev_slope = np.mean(self._prev_slope, axis=1)  # (N,)
+            # Trapezoidal midpoint slope cancels the O(b2 * r^2) quadratic smile-curvature bias
+            # identically on large finite spot moves/jumps while remaining 100% strictly causal at t+1.
+            mid_slope = 0.5 * (self._prev_slope + slope_now)
+            mean_mid_slope = np.mean(mid_slope, axis=1)  # (N,)
 
             # 1. Cross-strike demeaned regression identifies sticky-delta (1) vs sticky-strike (0)
             y_demean = d_vols - mean_d_vol[:, np.newaxis]
-            x_demean = -(self._prev_slope - mean_prev_slope[:, np.newaxis]) * log_ret[:, np.newaxis]
+            x_demean = -(mid_slope - mean_mid_slope[:, np.newaxis]) * log_ret[:, np.newaxis]
             self.slide_num = c.slide_forgetting * self.slide_num + np.sum(x_demean * y_demean, axis=1)
             self.slide_den = c.slide_forgetting * self.slide_den + np.sum(x_demean * x_demean, axis=1)
             has_curv = self.slide_den > 1e-12
@@ -257,7 +260,7 @@ class ShadowDeltaEstimator:
             )
 
             # 2. Recover parallel spot-vol level move and update causal RLS leverage beta
-            d_level = mean_d_vol + self.lambda_slide * mean_prev_slope * log_ret
+            d_level = mean_d_vol + self.lambda_slide * mean_mid_slope * log_ret
             self.cov_r_dvol = c.forgetting * self.cov_r_dvol + log_ret * d_level
             self.var_r = c.forgetting * self.var_r + log_ret * log_ret
             prior_var = c.prior_var_bars * (c.sigma_ref**2) * max(self.dt_years, 1e-12)
