@@ -1,6 +1,18 @@
 # optmm
 
-**Multi-strike, multi-expiry options market making simulator & research suite** featuring vectorized Black-76 pricing, analytical first- and second-order Greeks, strict put-call parity, cross-strike & two-expiry calendar no-arbitrage enforcement, stochastic-volatility jump regimes with sticky-delta/sticky-strike dynamics, informed volatility/jump order flow, a strictly causal dual-channel Bayesian regime/toxicity filter, strictly causal Shadow Delta hedging, Whalley-Wilmott (1997) transaction-cost-optimal delta hedging bands, cross-expiry back-straddle gamma/vega hedging, exact P&L conservation attribution, and calibration to live Deribit BTC & ETH option books.
+**In plain English:** An options market maker posts live buy and sell prices on dozens of options at once, earning a small fee (the bid-ask spread) on each trade while trying not to get wiped out when prices or volatility suddenly jump. That's harder than it sounds: selling options feels like picking up steady pennies until a sudden move triggers a sharp loss ("short gamma"), hedging too often burns your profit in trading fees, and if counterparties know volatility is about to jump, naive quotes get picked off.
+
+`optmm` is a realistic multi-strike, two-expiry options market-making simulator anchored to real Deribit Bitcoin and Ethereum option books, with exact accounting that traces every cent of profit and loss. Six reproducible experiments show:
+- **Optimal hedging bands:** Waiting until risk crosses a transaction-cost-adjusted threshold cuts hedging fees by **85%** without adding risk.
+- **Hidden vol-crush whipsaw:** Naive inventory skewing actually loses *more* money when volatility jumps and mean-reverts unless paired with a live toxic-flow filter.
+- **Shadow Delta:** Adjusting hedges for how the volatility curve moves with spot price cuts hedging error by up to **36.5%**.
+- **Calendar hedging:** Hedging risky 7-day short options with calmer 30-day options cuts crash gamma losses by **94.5%**.
+
+---
+
+## Technical Overview
+
+Multi-strike, multi-expiry options market making simulator & research suite featuring vectorized Black-76 pricing, analytical first- and second-order Greeks, strict put-call parity, cross-strike & two-expiry calendar no-arbitrage enforcement, stochastic-volatility jump regimes with sticky-delta/sticky-strike dynamics, informed volatility/jump order flow, a strictly causal dual-channel Bayesian regime/toxicity filter, strictly causal Shadow Delta hedging, Whalley-Wilmott (1997) transaction-cost-optimal delta hedging bands, cross-expiry back-straddle gamma/vega hedging, exact P&L conservation attribution, and calibration to live Deribit BTC & ETH option books.
 
 See [REPORT.md](REPORT.md) for the complete quantitative findings, attribution tables, and 300 DPI figures.
 
