@@ -100,8 +100,9 @@ def build_deribit_replay_paths(
     inst_vols = np.broadcast_to(inst_rv[np.newaxis, :], (n_paths, m + 1)).copy()
     jump_sizes = np.zeros((n_paths, m + 1), dtype=np.float64)
 
-    # Observed Deribit half-spreads across Call and Put books
-    ref_hs = np.concatenate([ds.call_half_spread_usd, ds.put_half_spread_usd])
+    # Liquid OTM-anchored parity-consistent half-spreads across Call and Put books
+    # (avoids inflated deep-ITM Deribit book spreads that no liquidity taker would cross vs OTM+futures)
+    ref_hs = np.concatenate([ds.ref_half_spread_usd, ds.ref_half_spread_usd])
     # Safeguard against zero spreads
     floor_usd = ds.initial_forward * 2e-4
     ref_hs = np.maximum(ref_hs, floor_usd)
@@ -129,7 +130,7 @@ def simulate_deribit_calibrated_mc(
     seed: int = 404,
 ) -> MarketPaths:
     """Simulate full-session stochastic-vol/jump Monte Carlo anchored to Deribit's real strike/smile/spread geometry."""
-    ref_hs = np.concatenate([ds.call_half_spread_usd, ds.put_half_spread_usd])
+    ref_hs = np.concatenate([ds.ref_half_spread_usd, ds.ref_half_spread_usd])
     ref_hs = np.maximum(ref_hs, ds.initial_forward * 2e-4)
 
     cfg = MarketConfig(

@@ -20,7 +20,7 @@ All tests and lint checks must pass cleanly before committing.
    - At every strike $K$, pricing satisfies $|C(K) - P(K) - e^{-rT}(F - K)| < 10^{-12}$.
    - Desk quotes satisfy zero conversion/reversal arbitrage (`C_bid - P_ask <= D*(F - K) <= C_ask - P_bid`) and cross-strike monotonicity (`C_bid(K_{i+1}) <= C_ask(K_i)`, `P_bid(K_i) <= P_ask(K_{i+1})`) at every step.
 3. **Exact P&L conservation law**:
-   - On every step and every simulated path, `Spread/Edge + Delta + Gamma + Theta + Vega + Vanna + Volga + Hedge TxCost + Higher-Order Residual == Exact Total MTM P&L` within `< 1e-12`.
+   - On every step and every simulated path, `Spread/Edge + Delta + Gamma + Theta + Vega + Vanna + Volga + Financing + Hedge TxCost + Higher-Order Residual == Exact Total MTM P&L` within `< 1e-12` (with self-financing cash interest `cash * (exp(r * dt) - 1)` when `r != 0`).
 4. **Causal online estimation**:
    - The Bayesian flow-toxicity / vol-regime filter uses strictly causal past observations ($\mathcal{F}_t$); never future prices or regimes.
 5. **Reproducibility**:

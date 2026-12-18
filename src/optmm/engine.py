@@ -11,7 +11,7 @@ from optmm.estimator import BayesianToxicityEstimator, EstimatorConfig
 from optmm.flow import FlowConfig, precompute_informed_signals, sample_step_fills
 from optmm.market import MarketPaths
 from optmm.policies import PolicyConfig, compute_delta_hedge, compute_desk_quotes
-from optmm.pricing import check_chain_no_arbitrage, price_full_chain
+from optmm.pricing import count_chain_no_arbitrage_violations, price_full_chain
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,7 @@ class SimulationResult:
         sharpe = mean_pnl / std_pnl if std_pnl > 1e-12 else 0.0
         p05 = float(np.percentile(pnl, 5))
         cvar05 = float(np.mean(pnl[pnl <= p05])) if np.any(pnl <= p05) else p05
+        hedge_pnl = self.attribution.delta_pnl + self.attribution.hedge_tx_cost
         out = {
             "mean_pnl": mean_pnl,
             "std_pnl": std_pnl,
@@ -73,6 +74,8 @@ class SimulationResult:
             "mean_hedge_turnover": float(np.mean(self.hedge_turnover_notional)),
             "mean_hedge_count": float(np.mean(self.hedge_trade_count)),
             "mean_rms_delta": float(np.mean(self.rms_net_delta)),
+            "mean_hedge_pnl": float(np.mean(hedge_pnl)),
+            "std_hedge_pnl": float(np.std(hedge_pnl, ddof=1)) if hedge_pnl.size > 1 else 0.0,
             "arb_violations": float(self.arb_violations),
         }
         out.update(self.attribution.summary_means())
@@ -187,7 +190,19 @@ def run_simulation(
         p_stress=est.p_stress,
         vega_pressure=est.normalized_vega_pressure,
         rate=paths.rate,
+        p_regime=est.p_regime,
+        p_toxic=est.p_toxic,
     )
+    if verify_quotes_no_arb:
+        arb_violations += count_chain_no_arbitrage_violations(
+            strikes=paths.strikes,
+            forwards=paths.forwards[:, 0],
+            ttm=float(paths.ttms[0]),
+            mid_prices=chain_t.price,
+            bid_prices=q0.bid,
+            ask_prices=q0.ask,
+            rate=paths.rate,
+        )
     dq_b0, dq_s0, inf_b0, inf_s0 = sample_step_fills(
         step=0,
         chain=chain_t,
@@ -210,6 +225,16 @@ def run_simulation(
     total_fills += np.sum(dq_b0 + dq_s0, axis=1)
     informed_fills += np.sum(inf_b0 + inf_s0, axis=1)
 
+    # Seed estimator causal memory with t=0 fills (consistent with t >= 1 ordering before hedging)
+    est.update_flow(
+        dq_buy=dq_b0,
+        dq_sell=dq_s0,
+        vega=chain_t.vega,
+        current_mid=chain_t.price,
+        delta=chain_t.delta,
+        lot_size=flow_cfg.lot_size,
+    )
+
     du0 = compute_delta_hedge(
         policy=policy,
         step=0,
@@ -230,14 +255,6 @@ def run_simulation(
     _neumaier_add(attrib.hedge_tx_cost, attrib_comp.hedge_tx_cost, -tx0)
     hedge_turnover += np.abs(du0) * paths.forwards[:, 0]
     hedge_count += (np.abs(du0) > 1e-10).astype(np.float64)
-
-    # Seed estimator causal memory with t=0 fills
-    est.update_flow(
-        dq_buy=dq_b0,
-        dq_sell=dq_s0,
-        vega=chain_t.vega,
-        current_mid=chain_t.price,
-    )
 
     if record_trace:
         tr_spread_mult[0] = q0.spread_mult[0]
@@ -264,6 +281,12 @@ def run_simulation(
             strike_vols=vols_next,
             rate=paths.rate,
         )
+
+        # Self-financing cash interest when r != 0 (eliminates riskless conversion/box carry)
+        if paths.rate != 0.0:
+            cash_int = (cash + cash_comp) * float(np.expm1(paths.rate * dt))
+            _neumaier_add(cash, cash_comp, cash_int)
+            _neumaier_add(attrib.financing_pnl, attrib_comp.financing_pnl, cash_int)
 
         # Credit futures variation margin directly to cash
         vm_step = und_pos * df
@@ -296,12 +319,13 @@ def run_simulation(
 
         sum_sq_delta += net_delta_pre * net_delta_pre
 
-        # --- Causal Bayesian market update (return + 1-step fill markout) BEFORE quoting ---
+        # --- Causal Bayesian market update (return + 1-step delta-hedged markout) BEFORE quoting ---
         log_ret = np.log(f_next / f_prev)
         est.update_market(
             log_ret=log_ret,
             current_mid=chain_next.price,
             ref_half_spreads=paths.ref_half_spreads,
+            df=df,
         )
 
         # --- Step t+1 quoting, fills, and hedging (skip new fills on terminal step m-1) ---
@@ -320,22 +344,21 @@ def run_simulation(
                 p_stress=est.p_stress,
                 vega_pressure=est.normalized_vega_pressure,
                 rate=paths.rate,
+                p_regime=est.p_regime,
+                p_toxic=est.p_toxic,
             )
 
             if verify_quotes_no_arb:
-                # Verify zero conversion/reversal & cross-strike arb on sample paths
-                for idx in range(min(n_paths, 8)):
-                    chk = check_chain_no_arbitrage(
-                        strikes=paths.strikes,
-                        forward=float(f_next[idx]),
-                        ttm=float(paths.ttms[t + 1]),
-                        mid_prices=chain_next.price[idx],
-                        bid_prices=q_dec.bid[idx],
-                        ask_prices=q_dec.ask[idx],
-                        rate=paths.rate,
-                    )
-                    if not chk.all_passed:
-                        arb_violations += 1
+                # Vectorized verification of zero conversion/reversal, vertical & butterfly arb on ALL paths
+                arb_violations += count_chain_no_arbitrage_violations(
+                    strikes=paths.strikes,
+                    forwards=f_next,
+                    ttm=float(paths.ttms[t + 1]),
+                    mid_prices=chain_next.price,
+                    bid_prices=q_dec.bid,
+                    ask_prices=q_dec.ask,
+                    rate=paths.rate,
+                )
 
             dq_b, dq_s, inf_b, inf_s = sample_step_fills(
                 step=t + 1,
@@ -361,12 +384,14 @@ def run_simulation(
             total_fills += np.sum(dq_b + dq_s, axis=1)
             informed_fills += np.sum(inf_b + inf_s, axis=1)
 
-            # Feed observed step-(t+1) fills into causal vega imbalance & markout tracker
+            # Feed observed step-(t+1) fills into causal vega imbalance & delta-hedged markout tracker
             est.update_flow(
                 dq_buy=dq_b,
                 dq_sell=dq_s,
                 vega=chain_next.vega,
                 current_mid=chain_next.price,
+                delta=chain_next.delta,
+                lot_size=flow_cfg.lot_size,
             )
 
             du = compute_delta_hedge(
@@ -421,6 +446,7 @@ def run_simulation(
     attrib.vega_pnl += attrib_comp.vega_pnl
     attrib.vanna_pnl += attrib_comp.vanna_pnl
     attrib.volga_pnl += attrib_comp.volga_pnl
+    attrib.financing_pnl += attrib_comp.financing_pnl
     attrib.hedge_tx_cost += attrib_comp.hedge_tx_cost
     attrib.higher_order_residual += attrib_comp.higher_order_residual
 

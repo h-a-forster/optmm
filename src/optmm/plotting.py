@@ -203,12 +203,12 @@ def plot_experiment_2(exp2: dict[str, Any], fig_dir: Path) -> Path:
     ax.set_ylabel("Mean Hedge Tx Cost Paid (USD)")
     ax.legend(loc="upper left", fontsize=8.0)
 
-    # Panel C: Risk-Return Pareto Frontier at 4 bps
+    # Panel C: Pure Delta-Hedging Cost vs. Tracking-Error Pareto Frontier at 4 bps
     ax = axes[2]
-    fx_std = [r["std_pnl"] for r in exp2["pareto_fixed"]]
-    fx_mean = [r["mean_pnl"] for r in exp2["pareto_fixed"]]
-    ww_std = [r["std_pnl"] for r in exp2["pareto_ww"]]
-    ww_mean = [r["mean_pnl"] for r in exp2["pareto_ww"]]
+    fx_std = [r["std_hedge_pnl"] for r in exp2["pareto_fixed"]]
+    fx_mean = [r["mean_hedge_pnl"] for r in exp2["pareto_fixed"]]
+    ww_std = [r["std_hedge_pnl"] for r in exp2["pareto_ww"]]
+    ww_mean = [r["mean_hedge_pnl"] for r in exp2["pareto_ww"]]
 
     ax.plot(
         fx_std,
@@ -232,41 +232,50 @@ def plot_experiment_2(exp2: dict[str, Any], fig_dir: Path) -> Path:
 
     fd = exp2["pareto_full_desk"]
     ax.scatter(
-        [fd["std_pnl"]],
-        [fd["mean_pnl"]],
+        [fd["std_hedge_pnl"]],
+        [fd["mean_hedge_pnl"]],
         marker="*",
         s=190,
         color=PALETTE["full_desk"],
         edgecolor="#111111",
         linewidth=0.7,
         zorder=6,
-        label=f"Full Desk (SR={fd['sharpe']:.2f})",
+        label=f"Full Desk (Total σ={fd['std_pnl']:.1f})",
     )
 
-    # Annotate selected fixed intervals cleanly without touching curves
+    # Annotate selected fixed intervals cleanly with generous margin
     for r in exp2["pareto_fixed"]:
         k = int(r["param"])
         if k == 1:
-            offset = (7, -4)
+            offset = (7, 2)
         elif k == 4:
-            offset = (7, -6)
+            offset = (7, -10)
+        elif k == 16:
+            offset = (6, -11)
         elif k == 32:
-            offset = (5, 7)
+            offset = (-18, 8)
         else:
             continue
         ax.annotate(
             f"k={k}",
-            (r["std_pnl"], r["mean_pnl"]),
+            (r["std_hedge_pnl"], r["mean_hedge_pnl"]),
             textcoords="offset points",
             xytext=offset,
             fontsize=8.0,
             color=PALETTE["fixed_1"],
         )
 
-    ax.set_title(f"C. Risk-Return Pareto Frontier (c_tx = {exp2['pareto_tx_bps']:.0f} bps)")
-    ax.set_xlabel("Session P&L Std. Dev. (USD) — Lower Is Better")
-    ax.set_ylabel("Mean Session P&L (USD) — Higher Is Better")
-    ax.legend(loc="center left", fontsize=8.0)
+    all_x = fx_std + ww_std + [fd["std_hedge_pnl"]]
+    all_y = fx_mean + ww_mean + [fd["mean_hedge_pnl"]]
+    x_span = max(max(all_x) - min(all_x), 1.0)
+    y_span = max(max(all_y) - min(all_y), 1.0)
+    ax.set_xlim(max(-0.5, min(all_x) - 0.08 * x_span), max(all_x) + 0.14 * x_span)
+    ax.set_ylim(min(all_y) - 0.12 * y_span, max(all_y) + 0.18 * y_span)
+
+    ax.set_title(f"C. Hedging Tracking-Error Pareto (c_tx = {exp2['pareto_tx_bps']:.0f} bps)")
+    ax.set_xlabel("Hedging Tracking Error Std(Δ + Tx) (USD)")
+    ax.set_ylabel("Mean Hedging P&L (Δ + Tx) (USD)")
+    ax.legend(loc="lower right", fontsize=7.8)
 
     fig.suptitle(
         f"Experiment 2: Whalley-Wilmott Hedging Band vs. Fixed-Interval Pareto Frontier (N = {exp2['n_paths']} Paths)",
@@ -368,7 +377,8 @@ def plot_experiment_3(exp3: dict[str, Any], fig_dir: Path) -> Path:
         l2[0],
     ]
     ax.legend(handles=handles, loc="upper center", ncol=2, fontsize=7.3)
-    ax.set_title("D. Dual-Channel Causal Bayesian Detection & Spread Defense (Path 0)")
+    path_idx = int(tr.get("path_index", 0))
+    ax.set_title(f"D. Dual-Channel Causal Bayesian Detection & Spread Defense (Path {path_idx})")
 
     fig.suptitle(
         f"Experiment 3: Informed Vol-Flow Adverse Selection & Online Bayesian Defense (N = {exp3['n_paths']} Paths)",
@@ -445,7 +455,11 @@ def plot_experiment_4(exp4: dict[str, Any], fig_dir: Path) -> Path:
     )
     ax2.set_ylabel("Mark ATM Implied Vol (%)")
     ax2.grid(False)
-    ax.legend(handles=[l1[0], l2[0], l3[0], l4[0]], loc="lower left", fontsize=7.6)
+    y1_lo, y1_hi = ax.get_ylim()
+    ax.set_ylim(y1_lo - 0.08 * (y1_hi - y1_lo), y1_hi + 0.30 * (y1_hi - y1_lo))
+    y2_lo, y2_hi = ax2.get_ylim()
+    ax2.set_ylim(y2_lo - 0.12 * (y2_hi - y2_lo), y2_hi + 0.28 * (y2_hi - y2_lo))
+    ax.legend(handles=[l1[0], l2[0], l3[0], l4[0]], loc="upper center", ncol=2, fontsize=7.4)
     ax.set_title("B. Live 70-Minute Deribit Forward & ATM IV Replay (2026-11-25)")
 
     # Panel C: Live 70-Minute Replay Exact P&L Attribution on BTC-4DEC26 (in bps of F0)

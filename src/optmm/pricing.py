@@ -191,20 +191,40 @@ def implied_vol_black76(
     is_call: bool,
     rate: float = 0.0,
     tol: float = 1e-11,
-    max_iter: int = 60,
+    max_iter: int = 80,
 ) -> float:
     """Invert Black-76 price to implied volatility via safeguarded Newton-Raphson."""
+    if ttm <= 0.0:
+        intrinsic_0 = max(forward - strike, 0.0) if is_call else max(strike - forward, 0.0)
+        if price <= intrinsic_0 + 1e-14:
+            return MIN_SIGMA
+        raise ValueError(f"Non-intrinsic option price {price} at non-positive ttm={ttm}")
+
     disc = float(np.exp(-rate * ttm))
     intrinsic = disc * max(forward - strike, 0.0) if is_call else disc * max(strike - forward, 0.0)
+    upper_bound = disc * forward if is_call else disc * strike
+    if price < intrinsic - 1e-12 or price >= upper_bound:
+        raise ValueError(
+            f"Option price {price} outside Black-76 no-arbitrage bounds [{intrinsic}, {upper_bound})"
+        )
     if price <= intrinsic + 1e-14:
         return MIN_SIGMA
 
+    # Dynamically expand upper volatility bracket for extreme high-vol quotes
     lo, hi = MIN_SIGMA, 5.0
-    sigma = 0.50
+    while hi < 25.0:
+        hi_price = float(black76_price_and_greeks(forward, strike, ttm, hi, is_call, rate=rate).price)
+        if hi_price >= price:
+            break
+        lo = hi
+        hi *= 2.0
+
+    price_tol = max(tol, tol * abs(price))
+    sigma = min(max(0.50, 0.5 * (lo + hi)), hi)
     for _ in range(max_iter):
         val = black76_price_and_greeks(forward, strike, ttm, sigma, is_call, rate=rate)
         diff = float(val.price) - price
-        if abs(diff) < tol:
+        if abs(diff) <= price_tol:
             return sigma
         if diff > 0.0:
             hi = sigma
@@ -292,10 +312,26 @@ def check_chain_no_arbitrage(
         )
         quote_parity_ok = not_crossed and conv_rev_ok
 
-        # No cross-strike vertical arbitrage: cannot buy lower-K call cheaper than selling higher-K call
-        call_vert_ok = bool(np.all(c_bid[1:] <= c_ask[:-1] + tol))
-        put_vert_ok = bool(np.all(p_bid[:-1] <= p_ask[1:] + tol))
-        quote_cross_ok = call_vert_ok and put_vert_ok
+        # No cross-strike vertical arbitrage (both lower monotonicity and upper discounted spread cap)
+        dk = np.diff(k)
+        call_vert_ok = bool(
+            np.all(c_bid[1:] <= c_ask[:-1] + tol)
+            and np.all(c_bid[:-1] - c_ask[1:] <= disc * dk + tol)
+        )
+        put_vert_ok = bool(
+            np.all(p_bid[:-1] <= p_ask[1:] + tol)
+            and np.all(p_bid[1:] - p_ask[:-1] <= disc * dk + tol)
+        )
+        # No quote-level butterfly arbitrage (buying a nonnegative call/put butterfly cannot cost < 0)
+        if n_k >= 3:
+            w1 = (k[2:] - k[1:-1]) / (k[2:] - k[:-2])
+            w3 = (k[1:-1] - k[:-2]) / (k[2:] - k[:-2])
+            call_bfly_q_ok = bool(np.all(w1 * c_ask[:-2] - c_bid[1:-1] + w3 * c_ask[2:] >= -tol))
+            put_bfly_q_ok = bool(np.all(w1 * p_ask[:-2] - p_bid[1:-1] + w3 * p_ask[2:] >= -tol))
+        else:
+            call_bfly_q_ok = True
+            put_bfly_q_ok = True
+        quote_cross_ok = call_vert_ok and put_vert_ok and call_bfly_q_ok and put_bfly_q_ok
 
     return ArbitrageCheckResult(
         parity_max_err=parity_err,
@@ -305,3 +341,104 @@ def check_chain_no_arbitrage(
         quote_parity_ok=quote_parity_ok,
         quote_cross_strike_ok=quote_cross_ok,
     )
+
+
+def count_chain_no_arbitrage_violations(
+    strikes: np.ndarray,
+    forwards: np.ndarray,
+    ttm: float,
+    mid_prices: np.ndarray,
+    bid_prices: np.ndarray,
+    ask_prices: np.ndarray,
+    rate: float = 0.0,
+    tol: float = 1e-10,
+) -> int:
+    """Vectorized check of static & quote-level no-arbitrage across ALL N paths simultaneously."""
+    k = np.asarray(strikes, dtype=np.float64)
+    n_k = len(k)
+    f = np.asarray(forwards, dtype=np.float64)[:, np.newaxis]
+    disc = float(np.exp(-rate * ttm))
+    synth_fwd = disc * (f - k[np.newaxis, :])
+
+    c_mid = mid_prices[:, :n_k]
+    p_mid = mid_prices[:, n_k:]
+    c_bid = bid_prices[:, :n_k]
+    p_bid = bid_prices[:, n_k:]
+    c_ask = ask_prices[:, :n_k]
+    p_ask = ask_prices[:, n_k:]
+
+    # Scale tolerance minimally for large forwards ($60k BTC float64 ULP ~ 1e-11)
+    eff_tol = tol * np.maximum(1.0, np.abs(f[:, 0]) / 100.0)
+    eff_tol_2d = eff_tol[:, np.newaxis]
+
+    bad = np.any(np.abs((c_mid - p_mid) - synth_fwd) > eff_tol_2d, axis=1)
+    bad |= np.any(np.diff(c_mid, axis=1) > eff_tol_2d, axis=1)
+    bad |= np.any(np.diff(p_mid, axis=1) < -eff_tol_2d, axis=1)
+
+    dk = np.diff(k)[np.newaxis, :]
+    if n_k >= 3:
+        slopes = np.diff(c_mid, axis=1) / dk
+        bad |= np.any(np.diff(slopes, axis=1) < -eff_tol_2d, axis=1)
+
+    bad |= np.any(bid_prices > ask_prices + eff_tol_2d, axis=1)
+    bad |= np.any(c_bid - p_ask > synth_fwd + eff_tol_2d, axis=1)
+    bad |= np.any(c_ask - p_bid < synth_fwd - eff_tol_2d, axis=1)
+    bad |= np.any(c_bid[:, 1:] > c_ask[:, :-1] + eff_tol_2d, axis=1)
+    bad |= np.any(p_bid[:, :-1] > p_ask[:, 1:] + eff_tol_2d, axis=1)
+    bad |= np.any(c_bid[:, :-1] - c_ask[:, 1:] > disc * dk + eff_tol_2d, axis=1)
+    bad |= np.any(p_bid[:, 1:] - p_ask[:, :-1] > disc * dk + eff_tol_2d, axis=1)
+
+    if n_k >= 3:
+        w1 = ((k[2:] - k[1:-1]) / (k[2:] - k[:-2]))[np.newaxis, :]
+        w3 = ((k[1:-1] - k[:-2]) / (k[2:] - k[:-2]))[np.newaxis, :]
+        bad |= np.any(w1 * c_ask[:, :-2] - c_bid[:, 1:-1] + w3 * c_ask[:, 2:] < -eff_tol_2d, axis=1)
+        bad |= np.any(w1 * p_ask[:, :-2] - p_bid[:, 1:-1] + w3 * p_ask[:, 2:] < -eff_tol_2d, axis=1)
+
+    return int(np.sum(bad))
+
+
+def enforce_arbitrage_free_smile(
+    forward: np.ndarray,
+    strikes: np.ndarray,
+    ttm: float,
+    strike_vols: np.ndarray,
+    atm_iv: np.ndarray,
+    rate: float = 0.0,
+) -> np.ndarray:
+    """Guarantee static no-arbitrage (call/put monotonicity & butterfly) on simulated smile vols.
+
+    Under extreme forward moves, quadratic log-moneyness wings can violate Lee's moment bound
+    and produce non-monotone put/call prices. Any offending path smoothly damps its smile wings
+    toward its flat ATM implied vol until all static arbitrage checks pass.
+    """
+    vols = np.asarray(strike_vols, dtype=np.float64).copy()
+    n_k = len(strikes)
+    if n_k < 2:
+        return vols
+
+    f = np.asarray(forward, dtype=np.float64)
+    atm = np.asarray(atm_iv, dtype=np.float64)[:, np.newaxis]
+    dk = np.diff(strikes)[np.newaxis, :]
+    tol = (1e-10 * np.maximum(1.0, np.abs(f) / 100.0))[:, np.newaxis]
+
+    def _bad_mask(v: np.ndarray) -> np.ndarray:
+        ch = price_full_chain(f, strikes, ttm, v, rate=rate)
+        c_mid = ch.price[:, :n_k]
+        p_mid = ch.price[:, n_k:]
+        bad = np.any(np.diff(c_mid, axis=1) > tol, axis=1) | np.any(np.diff(p_mid, axis=1) < -tol, axis=1)
+        if n_k >= 3:
+            slopes = np.diff(c_mid, axis=1) / dk
+            bad |= np.any(np.diff(slopes, axis=1) < -tol, axis=1)
+        return bad
+
+    bad = _bad_mask(vols)
+    if not np.any(bad):
+        return vols
+
+    orig_vols = vols.copy()
+    for damp in (0.75, 0.50, 0.25, 0.10, 0.0):
+        vols[bad] = atm[bad] + damp * (orig_vols[bad] - atm[bad])
+        bad = _bad_mask(vols)
+        if not np.any(bad):
+            break
+    return vols

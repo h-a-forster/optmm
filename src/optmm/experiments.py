@@ -75,7 +75,7 @@ def run_experiment_1(n_paths: int = 1000, seed: int = 101) -> dict[str, Any]:
                 flow_cfg=flow_cfg,
                 estimator_cfg=est_cfg,
                 seed=seed + 500 + reg_idx * 10,
-                verify_quotes_no_arb=(pol_name == "full_desk"),
+                verify_quotes_no_arb=True,
             )
             reg_summary[pol_name] = sim.summary_metrics()
             reg_samples[pol_name] = sim.attribution.exact_total_pnl.tolist()
@@ -118,6 +118,7 @@ def run_experiment_2(n_paths: int = 1000, seed: int = 202) -> dict[str, Any]:
                 flow_cfg=flow_cfg,
                 estimator_cfg=est_cfg,
                 seed=seed + 77,
+                verify_quotes_no_arb=True,
             )
             row = sim.summary_metrics()
             row["tx_bps"] = tx
@@ -215,6 +216,7 @@ def run_experiment_3(n_paths: int = 1000, seed: int = 303) -> dict[str, Any]:
                 flow_cfg=fcfg,
                 estimator_cfg=est_cfg,
                 seed=seed + 99,
+                verify_quotes_no_arb=True,
             )
             row = sim.summary_metrics()
             row["alpha"] = a
@@ -249,6 +251,7 @@ def run_experiment_3(n_paths: int = 1000, seed: int = 303) -> dict[str, Any]:
     )
     assert diag_sim.trace is not None
     diag_trace = {
+        "path_index": diag_idx,
         "forwards": diag_sim.trace.forwards.tolist(),
         "atm_ivs": diag_sim.trace.atm_ivs.tolist(),
         "true_regime": diag_sim.trace.true_regime.tolist(),
@@ -296,9 +299,11 @@ def run_experiment_4(
             lookahead_steps=6,  # 60s forward lookahead on 10s bars
             signal_noise_iv=0.003,
         )
+        # Strictly causal estimator initialization using ONLY t=0 market observables
+        # (never future realized_vol_annualized of the replay window!)
         est_replay = EstimatorConfig(
             sigma_calm=ds.initial_atm_iv * 0.90,
-            sigma_stress=ds.realized_vol_annualized * 1.25,
+            sigma_stress=ds.initial_atm_iv * 1.65,
         )
 
         replay_metrics: dict[str, dict[str, float]] = {}
@@ -309,7 +314,7 @@ def run_experiment_4(
                 flow_cfg=replay_flow,
                 estimator_cfg=est_replay,
                 seed=seed + idx * 50,
-                verify_quotes_no_arb=(pol_name == "full_desk"),
+                verify_quotes_no_arb=True,
             )
             replay_metrics[pol_name] = sim.summary_metrics()
 
@@ -335,6 +340,7 @@ def run_experiment_4(
                 flow_cfg=mc_flow,
                 estimator_cfg=est_mc,
                 seed=seed + 2000 + idx * 50,
+                verify_quotes_no_arb=True,
             )
             mc_metrics[pol_name] = sim.summary_metrics()
 

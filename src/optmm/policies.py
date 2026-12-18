@@ -35,13 +35,14 @@ class PolicyConfig:
     ww_min_band_delta: float = 0.02  # Floor band when gamma is near zero to avoid micro-churn
     ww_stress_aversion_mult: float = 1.8  # Tighter WW band under high posterior stress (full_desk)
 
-    # Quoting & spread multipliers
+    # Quoting & spread multipliers (vol-regime widening decoupled from toxicity defense)
     base_spread_mult: float = 1.0
-    toxicity_spread_mult: float = 3.80  # Sharp spread widening scaled by p_toxic / p_stress^2
-    toxicity_passive_mult: float = 0.35  # Protective widening on passive side during toxic regimes
+    regime_spread_mult: float = 0.70  # Modest spread widening in high-vol regime (keeps active quoting)
+    toxicity_spread_mult: float = 2.80  # Asymmetric spread widening driven by detected flow toxicity
+    toxicity_passive_mult: float = 0.25  # Protective widening on passive side during toxic flow
     toxicity_iv_shift_mult: float = 0.70  # Directional IV shift in units of ATM half-spread vol
-    toxicity_pull_threshold: float = 0.75  # Pull attacked side when high toxicity & sweep align
-    stress_limit_cut: float = 0.75  # Cut vega/gamma risk limits by up to 75% under detected toxicity/stress
+    toxicity_pull_threshold: float = 0.72  # Pull attacked side ONLY when p_toxic & sweep align
+    stress_limit_cut: float = 0.55  # Cut vega/gamma risk limits by up to 55% under stress/toxicity
 
     # Inventory-aware vol skew (in units of ATM half-spread vol -> scale-invariant & never crosses fair)
     vega_skew_mult: float = 0.25  # Conservative reservation IV shift (avoids vol-crush whipsaw)
@@ -119,17 +120,31 @@ def _enforce_no_arb_reservation_vols(
     chain = price_full_chain(forward, strikes, ttm, res_vols, rate=rate)
 
     n_k = len(strikes)
-    if n_k >= 3:
-        c_mid = chain.price[:, :n_k]
+    if n_k >= 2:
+        disc = float(np.exp(-rate * ttm))
         dk = np.diff(strikes)[np.newaxis, :]
-        slopes = np.diff(c_mid, axis=1) / dk
-        bad_mono = np.any(np.diff(c_mid, axis=1) > 1e-10, axis=1)
-        bad_bfly = np.any(np.diff(slopes, axis=1) < -1e-10, axis=1)
-        bad = bad_mono | bad_bfly
+
+        def _find_bad(ch: ChainValuation) -> np.ndarray:
+            c_mid = ch.price[:, :n_k]
+            p_mid = ch.price[:, n_k:]
+            bad_m = np.any(np.diff(c_mid, axis=1) > 1e-10, axis=1) | np.any(
+                np.diff(p_mid, axis=1) < -1e-10, axis=1
+            )
+            slopes = np.diff(c_mid, axis=1) / dk
+            bad_m |= np.any(slopes < -disc - 1e-10, axis=1)
+            if n_k >= 3:
+                bad_m |= np.any(np.diff(slopes, axis=1) < -1e-10, axis=1)
+            return bad_m
+
+        bad = _find_bad(chain)
         if np.any(bad):
             parallel_shift = np.mean(iv_shift[bad], axis=1, keepdims=True)
             res_vols[bad] = np.clip(base_vols[bad] + parallel_shift, 0.05, 3.00)
             chain = price_full_chain(forward, strikes, ttm, res_vols, rate=rate)
+            still_bad = _find_bad(chain)
+            if np.any(still_bad):
+                res_vols[still_bad] = base_vols[still_bad]
+                chain = price_full_chain(forward, strikes, ttm, res_vols, rate=rate)
 
     return res_vols, chain
 
@@ -148,6 +163,8 @@ def compute_desk_quotes(
     p_stress: np.ndarray,
     vega_pressure: np.ndarray,
     rate: float = 0.0,
+    p_regime: np.ndarray | None = None,
+    p_toxic: np.ndarray | None = None,
 ) -> QuoteDecision:
     """Compute parity-consistent multi-strike bid/ask quotes for the given policy."""
     n_paths = forward.shape[0]
@@ -176,12 +193,20 @@ def compute_desk_quotes(
     port_vega = np.sum(option_pos * market_chain.vega, axis=1)  # (N,)
     port_gamma = np.sum(option_pos * market_chain.gamma, axis=1)  # (N,)
 
-    # Regime-adaptive effective risk limits: quadratic p_stress^2 avoids calm false-alarm drag
-    # while cutting capacity sharply once stress/toxicity is confirmed.
+    # Separate vol-regime (p_regime) from adverse-selection toxicity (p_toxic):
+    # High volatility alone widens spreads modestly & tightens limits/hedging so the desk stays
+    # actively quoting; sharp asymmetric widening & attacked-side quote pulls require high p_toxic.
+    p_reg = p_stress if p_regime is None else p_regime
+    p_tox = p_stress if p_toxic is None else p_toxic
+
     if use_bayes:
-        eff_p = p_stress * p_stress
-        limit_scale = np.maximum(1.0 - policy.stress_limit_cut * eff_p, 0.25)
+        eff_reg = p_reg * p_reg
+        eff_tox = p_tox * p_tox
+        eff_p = np.maximum(eff_reg, eff_tox)
+        limit_scale = np.maximum(1.0 - policy.stress_limit_cut * eff_p, 0.35)
     else:
+        eff_reg = np.zeros(n_paths, dtype=np.float64)
+        eff_tox = np.zeros(n_paths, dtype=np.float64)
         eff_p = np.zeros(n_paths, dtype=np.float64)
         limit_scale = np.ones(n_paths, dtype=np.float64)
 
@@ -199,11 +224,11 @@ def compute_desk_quotes(
     atm_ref_hs = 0.5 * (ref_half_spreads[atm_idx] + ref_half_spreads[n_k + atm_idx])
     atm_h_vol = np.clip(atm_ref_hs / atm_vega, 1e-4, 0.05)  # (N,)
 
-    # 1. Inventory-aware reservation IV shift (damped under high p_stress to avoid vol-crush whipsaw)
+    # 1. Inventory-aware reservation IV shift (damped under detected toxicity to avoid vol-crush whipsaw)
     strike_gamma = market_chain.gamma[:, :n_k]  # (N, K), identical for calls and puts
     g_max = np.maximum(np.max(strike_gamma, axis=1, keepdims=True), 1e-12)
     g_weight = strike_gamma / g_max  # in [0, 1]
-    inv_damp = (1.0 - 0.65 * eff_p)[:, np.newaxis]
+    inv_damp = (1.0 - 0.65 * eff_tox)[:, np.newaxis]
 
     iv_shift_inv = (
         inv_damp
@@ -214,21 +239,26 @@ def compute_desk_quotes(
         * atm_h_vol[:, np.newaxis]
     )
 
-    # 2. Bayesian toxicity & directional vega-pressure defense:
-    # Widen spreads aggressively when toxicity/stress posterior rises (clearing informed edge)
-    # while biasing extra protection onto the attacked side.
+    # 2. Decoupled Vol-Regime + Flow-Toxicity Spread & Skew Defense:
+    # - Vol-regime (eff_reg): symmetric modest widening to cover elevated gamma/hedging cost
+    # - Flow-toxicity (eff_tox): sharp asymmetric widening & directional IV shift against sweeps
     if use_bayes:
         buy_pressure = np.maximum(vega_pressure, 0.0)  # customers lifting desk asks
         sell_pressure = np.maximum(-vega_pressure, 0.0)  # customers hitting desk bids
-        ask_tox_mult = policy.base_spread_mult + eff_p * (
-            policy.toxicity_passive_mult + policy.toxicity_spread_mult * (0.65 + 0.35 * buy_pressure)
+        reg_add = policy.regime_spread_mult * eff_reg
+        ask_tox_mult = (
+            policy.base_spread_mult
+            + reg_add
+            + eff_tox * (policy.toxicity_passive_mult + policy.toxicity_spread_mult * (0.45 + 0.55 * buy_pressure))
         )
-        bid_tox_mult = policy.base_spread_mult + eff_p * (
-            policy.toxicity_passive_mult + policy.toxicity_spread_mult * (0.65 + 0.35 * sell_pressure)
+        bid_tox_mult = (
+            policy.base_spread_mult
+            + reg_add
+            + eff_tox * (policy.toxicity_passive_mult + policy.toxicity_spread_mult * (0.45 + 0.55 * sell_pressure))
         )
         spread_mult = 0.5 * (ask_tox_mult + bid_tox_mult)
         iv_shift_tox = (
-            policy.toxicity_iv_shift_mult * eff_p * vega_pressure * atm_h_vol
+            policy.toxicity_iv_shift_mult * eff_tox * vega_pressure * atm_h_vol
         )[:, np.newaxis]
     else:
         ask_tox_mult = np.full(n_paths, policy.base_spread_mult, dtype=np.float64)
@@ -275,8 +305,8 @@ def compute_desk_quotes(
     short_breach = (port_vega <= -eff_vega_limit) | (port_gamma <= -eff_gamma_limit)
     long_breach = (port_vega >= eff_vega_limit) | (port_gamma >= eff_gamma_limit)
     if use_bayes:
-        pull_ask = (p_stress >= policy.toxicity_pull_threshold) & (vega_pressure > 0.35)
-        pull_bid = (p_stress >= policy.toxicity_pull_threshold) & (vega_pressure < -0.35)
+        pull_ask = (p_tox >= policy.toxicity_pull_threshold) & (vega_pressure > 0.35)
+        pull_bid = (p_tox >= policy.toxicity_pull_threshold) & (vega_pressure < -0.35)
     else:
         pull_ask = np.zeros(n_paths, dtype=bool)
         pull_bid = np.zeros(n_paths, dtype=bool)

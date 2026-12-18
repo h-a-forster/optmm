@@ -7,7 +7,7 @@ from typing import Literal
 
 import numpy as np
 
-from optmm.pricing import price_full_chain, smile_iv
+from optmm.pricing import enforce_arbitrage_free_smile, price_full_chain, smile_iv
 
 RegimeMode = Literal["calm", "vol_jump", "regime_switch"]
 
@@ -154,7 +154,14 @@ def simulate_market_paths(
     regimes[:, 0] = reg_t
     inst_vols[:, 0] = np.sqrt(var_t)
     b1_t = cfg.skew_b1 + np.where(reg_t == 1, cfg.skew_stress_add, 0.0)
-    strike_vols[:, 0, :] = smile_iv(strikes, f_t, iv_t, skew_b1=b1_t, curv_b2=cfg.curv_b2)
+    strike_vols[:, 0, :] = enforce_arbitrage_free_smile(
+        f_t,
+        strikes,
+        float(ttms[0]),
+        smile_iv(strikes, f_t, iv_t, skew_b1=b1_t, curv_b2=cfg.curv_b2),
+        iv_t,
+        rate=cfg.rate,
+    )
 
     rho = cfg.rho_sv
     sqrt_one_minus_rho2 = np.sqrt(max(1.0 - rho * rho, 0.0))
@@ -217,7 +224,14 @@ def simulate_market_paths(
         regimes[:, t + 1] = reg_t
         inst_vols[:, t + 1] = inst_vol_next
         jump_sizes[:, t + 1] = j_log
-        strike_vols[:, t + 1, :] = smile_iv(strikes, f_t, iv_t, skew_b1=b1_t, curv_b2=cfg.curv_b2)
+        strike_vols[:, t + 1, :] = enforce_arbitrage_free_smile(
+            f_t,
+            strikes,
+            float(ttms[t + 1]),
+            smile_iv(strikes, f_t, iv_t, skew_b1=b1_t, curv_b2=cfg.curv_b2),
+            iv_t,
+            rate=cfg.rate,
+        )
 
     if cfg.ref_half_spreads is not None:
         ref_hs = np.asarray(cfg.ref_half_spreads, dtype=np.float64)

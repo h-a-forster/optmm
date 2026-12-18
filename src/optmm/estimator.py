@@ -32,12 +32,12 @@ class EstimatorConfig:
     ewma_flow_alpha: float = 0.25
 
     # Exact standardized likelihood-ratio parameters for flow toxicity:
-    # Under uninformed flow: z_flow ~ N(0, 1), norm_markout ~ N(0, markout_noise_std^2)
-    # Under toxic flow: z_flow ~ N(0, toxic_flow_std^2), norm_markout ~ N(-toxic_markout_shift, markout_noise_std^2)
-    toxic_flow_std: float = 2.00
-    toxic_markout_shift: float = 0.85
-    markout_noise_std: float = 3.20
-    flow_weight: float = 0.45
+    # Under uninformed flow: z_flow ~ N(0, 1), delta_hedged_markout ~ N(0, markout_noise_std^2)
+    # Under toxic flow: z_flow ~ N(0, toxic_flow_std^2), delta_hedged_markout ~ N(-toxic_markout_shift, markout_noise_std^2)
+    toxic_flow_std: float = 1.90
+    toxic_markout_shift: float = 0.70
+    markout_noise_std: float = 1.60
+    flow_weight: float = 0.50
     markout_weight: float = 1.00
 
 
@@ -63,6 +63,7 @@ class BayesianToxicityEstimator:
 
         self._prev_dq: np.ndarray | None = None
         self._prev_mid: np.ndarray | None = None
+        self._prev_delta: np.ndarray | None = None
 
     @property
     def p_stress(self) -> np.ndarray:
@@ -86,8 +87,9 @@ class BayesianToxicityEstimator:
         log_ret: np.ndarray,
         current_mid: np.ndarray,
         ref_half_spreads: np.ndarray,
+        df: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Causal market-step update: vol-regime HMM (returns) + toxicity filter (1-step markout)."""
+        """Causal market-step update: vol-regime HMM (returns) + toxicity filter (1-step delta-hedged markout)."""
         c = self.cfg
 
         # --- Channel 1: Volatility-Regime Hamilton HMM ---
@@ -103,11 +105,14 @@ class BayesianToxicityEstimator:
             (1.0 - c.ewma_rv_alpha) * (self.rv_ewma**2) + c.ewma_rv_alpha * inst_rv2
         )
 
-        # --- Channel 2: Flow-Toxicity Bayesian Update from 1-step realized fill markout ---
+        # --- Channel 2: Flow-Toxicity Bayesian Update from 1-step delta-hedged fill markout ---
         prior_tox = (1.0 - c.tox_p_10) * self.p_toxic + c.tox_p_01 * (1.0 - self.p_toxic)
         llr_markout = np.zeros(self.n_paths, dtype=np.float64)
         if self._prev_dq is not None and self._prev_mid is not None:
             dm = current_mid - self._prev_mid
+            if self._prev_delta is not None and df is not None:
+                # Subtract purely directional delta move so markout isolates vol/convexity toxicity
+                dm = dm - self._prev_delta * df[:, np.newaxis]
             prev_abs = np.abs(self._prev_dq)
             denom = np.sum(prev_abs * ref_half_spreads[np.newaxis, :], axis=1)
             safe_denom = np.where(denom > 1e-8, denom, 1.0)
@@ -128,6 +133,8 @@ class BayesianToxicityEstimator:
         dq_sell: np.ndarray,
         vega: np.ndarray,
         current_mid: np.ndarray,
+        delta: np.ndarray | None = None,
+        lot_size: float = 1.0,
     ) -> np.ndarray:
         """Causal post-fill toxicity update from variance-standardized customer vega sweeps."""
         c = self.cfg
@@ -141,8 +148,10 @@ class BayesianToxicityEstimator:
             (1.0 - c.ewma_flow_alpha) * self.abs_vega_ewma + c.ewma_flow_alpha * cust_abs_vega
         )
 
-        # Conditional null variance under independent balanced fills: sum_j (n_buy + n_sell)_j * vega_j^2
-        null_var = np.sum((dq_sell + dq_buy) * (vega * vega), axis=1)
+        # Conditional null variance under independent balanced fills of size lot_size:
+        # Var(sum (+/- L * vega_j)) = sum_j n_j * (L * vega_j)^2 = L * sum_j (dq_buy + dq_sell)_j * vega_j^2
+        eff_lot = max(float(lot_size), 1e-12)
+        null_var = np.sum((dq_sell + dq_buy) * (vega * vega), axis=1) * eff_lot
         has_flow = null_var > 1e-12
         safe_var = np.where(has_flow, null_var, 1.0)
         z_sq = np.where(has_flow, np.minimum((cust_net_vega * cust_net_vega) / safe_var, 16.0), 0.0)
@@ -159,4 +168,5 @@ class BayesianToxicityEstimator:
 
         self._prev_dq = dq_buy - dq_sell
         self._prev_mid = current_mid.copy()
+        self._prev_delta = delta.copy() if delta is not None else None
         return self.p_stress

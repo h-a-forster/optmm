@@ -209,3 +209,157 @@ def test_deribit_calibration_replay_invariants() -> None:
         assert res.arb_violations == 0
         # Relative conservation error < 1e-12 of initial forward
         assert res.attribution.max_conservation_error / ds.initial_forward < 1e-12
+
+
+def test_estimator_lot_size_invariance_and_delta_hedged_markout() -> None:
+    """Verify flow z-score is invariant to lot_size and delta-hedged markout ignores pure delta moves."""
+    dt = (15.0 / 60.0) / (24.0 * 365.0)
+    est1 = BayesianToxicityEstimator(n_paths=1, dt_years=dt)
+    est10 = BayesianToxicityEstimator(n_paths=1, dt_years=dt)
+    vega = np.full((1, 10), 10.0)
+    mid = np.full((1, 10), 5.0)
+    delta = np.full((1, 10), 0.5)
+    dq_b = np.zeros((1, 10))
+    dq_s = np.zeros((1, 10))
+    dq_s[0, 0] = 1.0
+
+    est1.update_flow(dq_b, dq_s, vega, mid, delta=delta, lot_size=1.0)
+    est10.update_flow(dq_b * 10.0, dq_s * 10.0, vega, mid, delta=delta, lot_size=10.0)
+    assert np.isclose(est1.p_toxic[0], est10.p_toxic[0], rtol=1e-12, atol=1e-12)
+
+    # Pure directional spot move (+2.0 USD -> +1.0 option delta move, zero IV move) must not spike toxicity
+    est_dh = BayesianToxicityEstimator(n_paths=1, dt_years=dt)
+    est_dh.update_flow(
+        np.array([[0.0]]), np.array([[1.0]]), np.array([[10.0]]), np.array([[5.0]]), delta=np.array([[0.5]])
+    )
+    p_before = float(est_dh.p_toxic[0])
+    est_dh.update_market(np.array([0.02]), np.array([[6.0]]), np.array([0.05]), df=np.array([2.0]))
+    assert abs(float(est_dh.p_toxic[0]) - p_before) < 0.015
+
+
+def test_causality_with_informed_flow_no_future_leakage() -> None:
+    """With alpha > 0, mutating future states strictly past t + lookahead_steps keeps history identical."""
+    h = 2
+    cfg = MarketConfig(strikes=default_strikes(100.0, 5), n_steps=40, regime_mode="regime_switch")
+    p1 = simulate_market_paths(cfg, n_paths=4, seed=11)
+
+    f2 = p1.forwards.copy()
+    iv2 = p1.atm_ivs.copy()
+    sv2 = p1.strike_vols.copy()
+    f2[:, 21 + h :] *= 1.35
+    iv2[:, 21 + h :] *= 1.90
+    sv2[:, 21 + h :, :] *= 1.90
+    p2 = type(p1)(
+        forwards=f2,
+        atm_ivs=iv2,
+        strike_vols=sv2,
+        regimes=p1.regimes.copy(),
+        inst_vols=p1.inst_vols.copy(),
+        jump_sizes=p1.jump_sizes.copy(),
+        ttms=p1.ttms.copy(),
+        strikes=p1.strikes.copy(),
+        ref_half_spreads=p1.ref_half_spreads.copy(),
+        dt_years=p1.dt_years,
+        rate=p1.rate,
+    )
+
+    pol = PolicyConfig(name="full_desk", use_bayesian_filter=True)
+    flow = FlowConfig(alpha_informed=0.30, lookahead_steps=h)
+    r1 = run_simulation(p1, pol, flow, seed=99, record_trace=True)
+    r2 = run_simulation(p2, pol, flow, seed=99, record_trace=True)
+    assert r1.trace is not None and r2.trace is not None
+    assert np.array_equal(r1.trace.p_stress[:21], r2.trace.p_stress[:21])
+    assert np.array_equal(r1.trace.p_toxic[:21], r2.trace.p_toxic[:21])
+    assert np.array_equal(r1.trace.cum_pnl[:21], r2.trace.cum_pnl[:21])
+
+
+def test_pnl_conservation_adversarial_edge_cases_and_nonzero_rate() -> None:
+    """Verify exact P&L conservation and zero arb on zero-trades, expiry T->0, big jumps, and r!=0."""
+    strikes = default_strikes(100.0, 5, 0.10)
+
+    # 1. Zero trades -> exact zero P&L and conservation
+    p_zero = simulate_market_paths(MarketConfig(strikes=strikes, n_steps=20), n_paths=8, seed=1)
+    r_zero = run_simulation(
+        p_zero, PolicyConfig(name="full_desk"), FlowConfig(base_arrival_rate=0.0, alpha_informed=0.0), seed=2
+    )
+    assert np.max(np.abs(r_zero.attribution.exact_total_pnl)) == 0.0
+    assert r_zero.attribution.max_conservation_error == 0.0
+
+    # 2. Running right into expiry T -> 0 with vol jumps
+    mcfg_exp = MarketConfig(
+        strikes=strikes,
+        ttm0=20 * (15.0 / 60.0) / (24.0 * 365.0),
+        n_steps=20,
+        regime_mode="vol_jump",
+    )
+    p_exp = simulate_market_paths(mcfg_exp, n_paths=16, seed=3)
+    r_exp = run_simulation(
+        p_exp, PolicyConfig(name="full_desk"), FlowConfig(alpha_informed=0.25), seed=4, verify_quotes_no_arb=True
+    )
+    assert r_exp.attribution.max_conservation_error < 1e-12
+    assert r_exp.arb_violations == 0
+
+    # 3. Extreme +/-45% jumps + near-zero & huge vol
+    p_jmp = simulate_market_paths(MarketConfig(strikes=strikes, n_steps=10), n_paths=4, seed=5)
+    f_ext = p_jmp.forwards.copy()
+    f_ext[0, 5:] *= 1.50
+    f_ext[1, 5:] *= 0.55
+    sv_ext = p_jmp.strike_vols.copy()
+    sv_ext[2, 5:, :] = 1e-6
+    sv_ext[3, 5:, :] = 2.50
+    p_ext = type(p_jmp)(
+        f_ext,
+        p_jmp.atm_ivs.copy(),
+        sv_ext,
+        p_jmp.regimes.copy(),
+        p_jmp.inst_vols.copy(),
+        p_jmp.jump_sizes.copy(),
+        p_jmp.ttms.copy(),
+        p_jmp.strikes.copy(),
+        p_jmp.ref_half_spreads.copy(),
+        p_jmp.dt_years,
+        0.0,
+    )
+    r_ext = run_simulation(
+        p_ext, PolicyConfig(name="full_desk"), FlowConfig(alpha_informed=0.20), seed=6, verify_quotes_no_arb=True
+    )
+    assert r_ext.attribution.max_conservation_error < 1e-12
+    assert r_ext.arb_violations == 0
+
+    # 4. Non-zero interest rate r=0.05 accrues cash financing and preserves exact conservation
+    mcfg_r = MarketConfig(strikes=strikes, ttm0=90.0 / 365.0, n_steps=40, rate=0.05, regime_mode="calm")
+    p_r = simulate_market_paths(mcfg_r, n_paths=16, seed=7)
+    r_r = run_simulation(
+        p_r, PolicyConfig(name="full_desk", hedge_tx_cost_bps=2.0), FlowConfig(alpha_informed=0.10), seed=8, verify_quotes_no_arb=True
+    )
+    assert r_r.attribution.max_conservation_error < 1e-12
+    assert r_r.arb_violations == 0
+    assert float(np.max(np.abs(r_r.attribution.financing_pnl))) > 0.0
+
+    # 5. Riskless conversion (+1 Call, -1 Put, -D Futures) with zero spread has exact 0 P&L at r=0.05
+    from optmm.pricing import price_full_chain
+
+    k_conv = np.array([80.0])
+    ttms_conv = np.linspace(1.0, 0.5, 11)
+    ch0 = price_full_chain(100.0, k_conv, float(ttms_conv[0]), np.array([0.30]), rate=0.05)
+    cash_conv = -(float(ch0.price[0]) - float(ch0.price[1]))  # Buy C, sell P at mid
+    for i in range(10):
+        dt_i = float(ttms_conv[i] - ttms_conv[i + 1])
+        cash_conv += cash_conv * float(np.expm1(0.05 * dt_i))
+    ch_end = price_full_chain(100.0, k_conv, float(ttms_conv[-1]), np.array([0.30]), rate=0.05)
+    mtm_end = cash_conv + (float(ch_end.price[0]) - float(ch_end.price[1]))
+    assert abs(mtm_end) < 1e-12
+
+
+def test_full_desk_active_fill_participation_in_vol_jump() -> None:
+    """Guard against Sharpe gaming via quoting shutdown: full_desk must retain >=30% fills in vol_jump."""
+    cfg = MarketConfig(strikes=default_strikes(100.0, 9, 0.12), n_steps=120, regime_mode="vol_jump")
+    paths = simulate_market_paths(cfg, n_paths=64, seed=101)
+    est_cfg = EstimatorConfig(sigma_calm=cfg.sigma_calm, sigma_stress=cfg.sigma_stress)
+    flow = FlowConfig(alpha_informed=0.20, uninformed_buy_bias=0.06)
+
+    base = run_simulation(paths, PolicyConfig(name="fixed_interval", hedge_tx_cost_bps=2.0), flow, est_cfg, seed=501)
+    desk = run_simulation(paths, PolicyConfig(name="full_desk", hedge_tx_cost_bps=2.0), flow, est_cfg, seed=501, verify_quotes_no_arb=True)
+    fill_retention = float(np.mean(desk.total_option_fills) / np.mean(base.total_option_fills))
+    assert fill_retention >= 0.30
+    assert desk.arb_violations == 0

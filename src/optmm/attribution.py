@@ -13,8 +13,8 @@ class PnLAttribution:
 
     Identity enforced on every path to < 1e-12:
         spread_edge + delta_pnl + gamma_pnl + theta_pnl + vega_pnl
-        + vanna_pnl + volga_pnl + hedge_tx_cost + higher_order_residual
-        == exact_total_pnl
+        + vanna_pnl + volga_pnl + financing_pnl + hedge_tx_cost
+        + higher_order_residual == exact_total_pnl
     """
 
     spread_edge: np.ndarray
@@ -27,6 +27,7 @@ class PnLAttribution:
     hedge_tx_cost: np.ndarray
     higher_order_residual: np.ndarray
     exact_total_pnl: np.ndarray
+    financing_pnl: np.ndarray
 
     @classmethod
     def zeros(cls, n_paths: int) -> PnLAttribution:
@@ -42,6 +43,7 @@ class PnLAttribution:
             hedge_tx_cost=z(),
             higher_order_residual=z(),
             exact_total_pnl=z(),
+            financing_pnl=z(),
         )
 
     @property
@@ -54,6 +56,7 @@ class PnLAttribution:
             + self.vega_pnl
             + self.vanna_pnl
             + self.volga_pnl
+            + self.financing_pnl
             + self.hedge_tx_cost
             + self.higher_order_residual
         )
@@ -86,6 +89,7 @@ class PnLAttribution:
             "vega_pnl": float(np.mean(self.vega_pnl)),
             "vanna_pnl": float(np.mean(self.vanna_pnl)),
             "volga_pnl": float(np.mean(self.volga_pnl)),
+            "financing_pnl": float(np.mean(self.financing_pnl)),
             "hedge_tx_cost": float(np.mean(self.hedge_tx_cost)),
             "higher_order_residual": float(np.mean(self.higher_order_residual)),
             "max_conservation_error": self.max_conservation_error,
