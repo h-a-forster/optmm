@@ -97,16 +97,30 @@ def compute_whalley_wilmott_band(
     where gamma_CARA = risk_aversion / F0 preserves scale invariance across asset price levels.
     When tx_cost_rate == 0, returns 0 (recovering exact frictionless delta hedging).
     """
+    if not np.isfinite(f0) or f0 <= 0.0:
+        raise ValueError(f"f0 must be finite and strictly positive, got {f0}")
+    if not np.isfinite(min_band) or min_band < 0.0:
+        raise ValueError(f"min_band must be finite and non-negative, got {min_band}")
+    ra_arr = np.asarray(risk_aversion, dtype=np.float64)
+    if not np.all(np.isfinite(ra_arr)) or np.any(ra_arr <= 0.0):
+        raise ValueError("risk_aversion must be finite and strictly positive")
+    f_arr = np.asarray(forward, dtype=np.float64)
+    g_arr = np.asarray(port_gamma, dtype=np.float64)
+    if not (np.all(np.isfinite(f_arr)) and np.all(np.isfinite(g_arr))):
+        raise ValueError("forward and port_gamma must be finite")
+
     if tx_cost_rate <= 0.0:
-        return np.zeros_like(forward, dtype=np.float64)
+        return np.zeros_like(f_arr, dtype=np.float64)
 
     disc = float(np.exp(-rate * ttm))
-    gamma_cara = np.maximum(np.asarray(risk_aversion, dtype=np.float64), 1e-8) / f0
-    arg = 1.5 * disc * tx_cost_rate * forward * (port_gamma * port_gamma) / gamma_cara
-    band = np.cbrt(np.maximum(arg, 0.0))
+    gamma_cara = ra_arr / f0
+    # Factor (A * G^2)^(1/3) = A^(1/3) * (|G|^(1/3))^2 to eliminate float64 overflow for huge |G|
+    coeff = np.cbrt(np.maximum(1.5 * disc * tx_cost_rate * f_arr / gamma_cara, 0.0))
+    g_cbrt = np.cbrt(np.abs(g_arr))
+    band = coeff * (g_cbrt * g_cbrt)
 
-    # Zakamulin-style floor when gamma is very small so tiny residual delta does not churn
-    return np.where(np.abs(port_gamma) * forward > 1e-6, np.maximum(band, min_band), min_band)
+    # Smooth Zakamulin-style floor (no jump discontinuity at |G|*F == 1e-6)
+    return np.maximum(band, min_band)
 
 
 def _enforce_no_arb_reservation_vols(
@@ -129,17 +143,24 @@ def _enforce_no_arb_reservation_vols(
     if n_k >= 2:
         disc = float(np.exp(-rate * ttm))
         dk = np.diff(strikes)[np.newaxis, :]
+        tol = (1e-10 * np.maximum(1.0, np.abs(forward) / 100.0))[:, np.newaxis]
+        if n_k >= 3:
+            w1_adj = ((strikes[2:] - strikes[1:-1]) / (strikes[2:] - strikes[:-2]))[np.newaxis, :]
+            w3_adj = ((strikes[1:-1] - strikes[:-2]) / (strikes[2:] - strikes[:-2]))[np.newaxis, :]
+        else:
+            w1_adj = w3_adj = np.empty((1, 0), dtype=np.float64)
 
         def _find_bad(ch: ChainValuation) -> np.ndarray:
             c_mid = ch.price[:, :n_k]
             p_mid = ch.price[:, n_k:]
-            bad_m = np.any(np.diff(c_mid, axis=1) > 1e-10, axis=1) | np.any(
-                np.diff(p_mid, axis=1) < -1e-10, axis=1
+            bad_m = (
+                ~np.all(np.isfinite(ch.price), axis=1)
+                | np.any(np.diff(c_mid, axis=1) > tol, axis=1)
+                | np.any(np.diff(p_mid, axis=1) < -tol, axis=1)
             )
-            slopes = np.diff(c_mid, axis=1) / dk
-            bad_m |= np.any(slopes < -disc - 1e-10, axis=1)
+            bad_m |= np.any(c_mid[:, :-1] - c_mid[:, 1:] > disc * dk + tol, axis=1)
             if n_k >= 3:
-                bad_m |= np.any(np.diff(slopes, axis=1) < -1e-10, axis=1)
+                bad_m |= np.any(w1_adj * c_mid[:, :-2] - c_mid[:, 1:-1] + w3_adj * c_mid[:, 2:] < -tol, axis=1)
             return bad_m
 
         bad = _find_bad(chain)
@@ -171,6 +192,8 @@ def compute_desk_quotes(
     rate: float = 0.0,
     p_regime: np.ndarray | None = None,
     p_toxic: np.ndarray | None = None,
+    net_port_vega: np.ndarray | None = None,
+    net_port_gamma: np.ndarray | None = None,
 ) -> QuoteDecision:
     """Compute parity-consistent multi-strike bid/ask quotes for the given policy."""
     n_paths = forward.shape[0]
@@ -195,9 +218,11 @@ def compute_desk_quotes(
     # --- Full Desk (and ablation full_desk_no_bayes) ---
     use_bayes = policy.use_bayesian_filter and (policy.name != "full_desk_no_bayes")
 
-    # Portfolio Greeks
+    # Portfolio Greeks for slice inventory skewing; optional combined-book Greeks for hard quote-pull limits
     port_vega = np.sum(option_pos * market_chain.vega, axis=1)  # (N,)
     port_gamma = np.sum(option_pos * market_chain.gamma, axis=1)  # (N,)
+    limit_vega = port_vega if net_port_vega is None else net_port_vega
+    limit_gamma = port_gamma if net_port_gamma is None else net_port_gamma
 
     # Separate vol-regime (p_regime) from adverse-selection toxicity (p_toxic):
     # High volatility alone widens spreads modestly & tightens limits/hedging so the desk stays
@@ -228,7 +253,7 @@ def compute_desk_quotes(
     atm_idx = np.argmax(strike_vega, axis=1)
     atm_vega = np.maximum(strike_vega[np.arange(n_paths), atm_idx], 1e-8)
     atm_ref_hs = 0.5 * (ref_half_spreads[atm_idx] + ref_half_spreads[n_k + atm_idx])
-    atm_h_vol = np.clip(atm_ref_hs / atm_vega, 1e-4, 0.05)  # (N,)
+    atm_h_vol = np.clip(atm_ref_hs / atm_vega, 0.0, 0.05)  # (N,)
 
     # 1. Inventory-aware reservation IV shift (damped under detected toxicity to avoid vol-crush whipsaw)
     strike_gamma = market_chain.gamma[:, :n_k]  # (N, K), identical for calls and puts
@@ -272,8 +297,8 @@ def compute_desk_quotes(
         spread_mult = np.full(n_paths, policy.base_spread_mult, dtype=np.float64)
         iv_shift_tox = 0.0
 
-    # Hard no-cross-fair guard: bound reservation IV shift to a fraction of min(bid, ask) half-spread vol
-    min_side_mult = np.minimum(bid_tox_mult, ask_tox_mult)
+    # Hard no-cross-fair guard: bound reservation IV shift to a fraction of clipped min(bid, ask) half-spread vol
+    min_side_mult = np.clip(np.minimum(bid_tox_mult, ask_tox_mult), 0.75, 8.0)
     max_iv_shift = (policy.max_skew_spread_frac * min_side_mult * atm_h_vol)[:, np.newaxis]
     total_iv_shift = np.clip(iv_shift_inv + iv_shift_tox, -max_iv_shift, max_iv_shift)
 
@@ -308,8 +333,8 @@ def compute_desk_quotes(
     ask = res_chain.price + hs_ask
 
     # 4. Hard Vega & Gamma Risk Limits + Bayesian Toxicity Quote-Pull on the attacked side
-    short_breach = (port_vega <= -eff_vega_limit) | (port_gamma <= -eff_gamma_limit)
-    long_breach = (port_vega >= eff_vega_limit) | (port_gamma >= eff_gamma_limit)
+    short_breach = (limit_vega <= -eff_vega_limit) | (limit_gamma <= -eff_gamma_limit)
+    long_breach = (limit_vega >= eff_vega_limit) | (limit_gamma >= eff_gamma_limit)
     if use_bayes:
         pull_ask = (p_tox >= policy.toxicity_pull_threshold) & (vega_pressure > 0.35)
         pull_bid = (p_tox >= policy.toxicity_pull_threshold) & (vega_pressure < -0.35)
@@ -349,7 +374,10 @@ def compute_delta_hedge(
         return np.zeros(n_paths, dtype=np.float64)
 
     if policy.use_shadow_delta and shadow_d_sigma_df is not None:
-        d_sigma_both = np.concatenate([shadow_d_sigma_df, shadow_d_sigma_df], axis=1)
+        if shadow_d_sigma_df.shape[1] == chain.delta.shape[1]:
+            d_sigma_both = shadow_d_sigma_df
+        else:
+            d_sigma_both = np.concatenate([shadow_d_sigma_df, shadow_d_sigma_df], axis=1)
         eff_delta = chain.delta + chain.vega * d_sigma_both
     else:
         eff_delta = chain.delta

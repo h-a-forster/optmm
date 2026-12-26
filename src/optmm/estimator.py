@@ -53,9 +53,21 @@ class BayesianToxicityEstimator:
     """
 
     def __init__(self, n_paths: int, dt_years: float, cfg: EstimatorConfig | None = None) -> None:
-        self.n_paths = n_paths
-        self.dt_years = dt_years
         self.cfg = cfg or EstimatorConfig()
+        c = self.cfg
+        if not np.isfinite(dt_years) or dt_years <= 0.0:
+            raise ValueError(f"dt_years must be finite and strictly positive, got {dt_years}")
+        if not (np.isfinite(c.sigma_calm) and c.sigma_calm > 0.0):
+            raise ValueError(f"sigma_calm must be finite and strictly positive, got {c.sigma_calm}")
+        if not (np.isfinite(c.sigma_stress) and c.sigma_stress > 0.0):
+            raise ValueError(f"sigma_stress must be finite and strictly positive, got {c.sigma_stress}")
+        if not (np.isfinite(c.toxic_flow_std) and c.toxic_flow_std > 0.0):
+            raise ValueError(f"toxic_flow_std must be finite and strictly positive, got {c.toxic_flow_std}")
+        if not (np.isfinite(c.markout_noise_std) and c.markout_noise_std > 0.0):
+            raise ValueError(f"markout_noise_std must be finite and strictly positive, got {c.markout_noise_std}")
+
+        self.n_paths = n_paths
+        self.dt_years = float(dt_years)
 
         self.p_regime = np.full(n_paths, self.cfg.init_p_regime, dtype=np.float64)
         self.p_toxic = np.full(n_paths, self.cfg.init_p_toxic, dtype=np.float64)
@@ -79,9 +91,9 @@ class BayesianToxicityEstimator:
 
     @staticmethod
     def _apply_bayes_llr(prior: np.ndarray, llr: np.ndarray) -> np.ndarray:
-        clipped_llr = np.clip(llr, -5.0, 5.0)
+        safe_llr = np.where(np.isfinite(llr), np.clip(llr, -5.0, 5.0), 0.0)
         p = np.clip(prior, 0.01, 0.99)
-        odds = (p / (1.0 - p)) * np.exp(clipped_llr)
+        odds = (p / (1.0 - p)) * np.exp(safe_llr)
         return np.clip(odds / (1.0 + odds), 0.01, 0.99)
 
     def update_market(
@@ -98,11 +110,17 @@ class BayesianToxicityEstimator:
         prior_reg = (1.0 - c.p_10) * self.p_regime + c.p_01 * (1.0 - self.p_regime)
         var_calm = (c.sigma_calm**2) * self.dt_years
         var_stress = (c.sigma_stress**2) * self.dt_years
-        r2 = log_ret * log_ret
-        llr_ret = 0.5 * (np.log(var_calm / var_stress) + r2 * (1.0 / var_calm - 1.0 / var_stress))
+        safe_ret = np.where(np.isfinite(log_ret), np.clip(log_ret, -5.0, 5.0), 0.0)
+        r2 = safe_ret * safe_ret
+        inv_var_diff = 1.0 / var_calm - 1.0 / var_stress
+        llr_ret = np.where(
+            np.isfinite(log_ret),
+            0.5 * (np.log(var_calm / var_stress) + r2 * inv_var_diff),
+            0.0,
+        )
         self.p_regime = self._apply_bayes_llr(prior_reg, llr_ret)
 
-        inst_rv2 = r2 / max(self.dt_years, 1e-12)
+        inst_rv2 = r2 / self.dt_years
         self.rv_ewma = np.sqrt(
             (1.0 - c.ewma_rv_alpha) * (self.rv_ewma**2) + c.ewma_rv_alpha * inst_rv2
         )
@@ -152,11 +170,30 @@ class BayesianToxicityEstimator:
 
         # Conditional null variance under independent balanced fills of size lot_size:
         # Var(sum (+/- L * vega_j)) = sum_j n_j * (L * vega_j)^2 = L * sum_j (dq_buy + dq_sell)_j * vega_j^2
+        # Scale-normalized form prevents float64 overflow (inf/inf = NaN) at extreme lot_size or vega.
+        # Require >= 2 fills: a single fill has z^2 == 1 identically under BOTH uninformed and toxic flow
+        # (zero cross-contract sweep dispersion information), so applying LLR would inject downward bias.
         eff_lot = max(float(lot_size), 1e-12)
-        null_var = np.sum((dq_sell + dq_buy) * (vega * vega), axis=1) * eff_lot
-        has_flow = null_var > 1e-12
-        safe_var = np.where(has_flow, null_var, 1.0)
-        z_sq = np.where(has_flow, np.minimum((cust_net_vega * cust_net_vega) / safe_var, 16.0), 0.0)
+        tot_dq = dq_sell + dq_buy
+        net_dq = dq_sell - dq_buy
+        fill_count = np.sum(tot_dq, axis=1) / eff_lot
+
+        v_scale = np.maximum(np.max(np.abs(vega), axis=1, keepdims=True), 1e-300)
+        q_scale = np.maximum(np.max(tot_dq, axis=1, keepdims=True), 1e-300)
+        v_norm = vega / v_scale
+        tot_q_norm = tot_dq / q_scale
+        net_q_norm = net_dq / q_scale
+
+        net_v_norm = np.sum(net_q_norm * v_norm, axis=1)
+        null_var_norm = np.sum(tot_q_norm * (v_norm * v_norm), axis=1) * (eff_lot / q_scale[:, 0])
+        has_flow = (
+            np.isfinite(net_v_norm)
+            & np.isfinite(null_var_norm)
+            & (null_var_norm > 1e-18)
+            & (fill_count > 1.0 + 1e-9)
+        )
+        safe_var = np.where(has_flow, null_var_norm, 1.0)
+        z_sq = np.where(has_flow, np.minimum((net_v_norm * net_v_norm) / safe_var, 16.0), 0.0)
 
         s1_sq = c.toxic_flow_std**2
         llr_flow = np.where(
@@ -246,12 +283,24 @@ class ShadowDeltaEstimator:
             mid_slope = 0.5 * (self._prev_slope + slope_now)
             mean_mid_slope = np.mean(mid_slope, axis=1)  # (N,)
 
+            # Guard against non-finite or extreme log returns overflowing RLS moments
+            valid_obs = np.isfinite(log_ret) & np.all(np.isfinite(res_vols), axis=1)
+            lr_safe = np.where(valid_obs, np.clip(log_ret, -5.0, 5.0), 0.0)
+
             # 1. Cross-strike demeaned regression identifies sticky-delta (1) vs sticky-strike (0)
             y_demean = d_vols - mean_d_vol[:, np.newaxis]
-            x_demean = -(mid_slope - mean_mid_slope[:, np.newaxis]) * log_ret[:, np.newaxis]
-            self.slide_num = c.slide_forgetting * self.slide_num + np.sum(x_demean * y_demean, axis=1)
-            self.slide_den = c.slide_forgetting * self.slide_den + np.sum(x_demean * x_demean, axis=1)
-            has_curv = self.slide_den > 1e-12
+            x_demean = -(mid_slope - mean_mid_slope[:, np.newaxis]) * lr_safe[:, np.newaxis]
+            self.slide_num = np.where(
+                valid_obs,
+                c.slide_forgetting * self.slide_num + np.sum(x_demean * y_demean, axis=1),
+                self.slide_num,
+            )
+            self.slide_den = np.where(
+                valid_obs,
+                c.slide_forgetting * self.slide_den + np.sum(x_demean * x_demean, axis=1),
+                self.slide_den,
+            )
+            has_curv = np.isfinite(self.slide_den) & (self.slide_den > 1e-12)
             safe_den = np.where(has_curv, self.slide_den, 1.0)
             self.lambda_slide = np.where(
                 has_curv,
@@ -260,14 +309,25 @@ class ShadowDeltaEstimator:
             )
 
             # 2. Recover parallel spot-vol level move and update causal RLS leverage beta
-            d_level = mean_d_vol + self.lambda_slide * mean_mid_slope * log_ret
-            self.cov_r_dvol = c.forgetting * self.cov_r_dvol + log_ret * d_level
-            self.var_r = c.forgetting * self.var_r + log_ret * log_ret
-            prior_var = c.prior_var_bars * (c.sigma_ref**2) * max(self.dt_years, 1e-12)
-            self.beta_level = np.clip(
-                self.cov_r_dvol / (self.var_r + prior_var),
-                -c.max_abs_beta,
-                c.max_abs_beta,
+            d_level = mean_d_vol + self.lambda_slide * mean_mid_slope * lr_safe
+            self.cov_r_dvol = np.where(
+                valid_obs,
+                c.forgetting * self.cov_r_dvol + lr_safe * d_level,
+                self.cov_r_dvol,
+            )
+            self.var_r = np.where(
+                valid_obs,
+                c.forgetting * self.var_r + lr_safe * lr_safe,
+                self.var_r,
+            )
+            prior_var = max(c.prior_var_bars, 0.0) * (c.sigma_ref**2) * max(self.dt_years, 1e-12)
+            denom = self.var_r + prior_var
+            has_denom = np.isfinite(denom) & (denom > 1e-18)
+            safe_rls_den = np.where(has_denom, denom, 1.0)
+            self.beta_level = np.where(
+                has_denom,
+                np.clip(self.cov_r_dvol / safe_rls_den, -c.max_abs_beta, c.max_abs_beta),
+                0.0,
             )
 
         self._prev_res_vols = res_vols.copy()

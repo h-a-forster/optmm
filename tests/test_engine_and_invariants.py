@@ -221,10 +221,12 @@ def test_estimator_lot_size_invariance_and_delta_hedged_markout() -> None:
     delta = np.full((1, 10), 0.5)
     dq_b = np.zeros((1, 10))
     dq_s = np.zeros((1, 10))
-    dq_s[0, 0] = 1.0
+    dq_s[0, 0] = 2.0
+    dq_s[0, 1] = 1.0
 
     est1.update_flow(dq_b, dq_s, vega, mid, delta=delta, lot_size=1.0)
     est10.update_flow(dq_b * 10.0, dq_s * 10.0, vega, mid, delta=delta, lot_size=10.0)
+    assert est1.p_toxic[0] > 0.10
     assert np.isclose(est1.p_toxic[0], est10.p_toxic[0], rtol=1e-12, atol=1e-12)
 
     # Pure directional spot move (+2.0 USD -> +1.0 option delta move, zero IV move) must not spike toxicity
@@ -363,3 +365,131 @@ def test_full_desk_active_fill_participation_in_vol_jump() -> None:
     fill_retention = float(np.mean(desk.total_option_fills) / np.mean(base.total_option_fills))
     assert fill_retention >= 0.30
     assert desk.arb_violations == 0
+
+
+def test_conservation_nan_rejection_large_scale_and_fractional_lot_share() -> None:
+    """Conservation asserts fail on NaN/Inf, scale cleanly at huge lot_size/rate, and keep exact fill share."""
+    from optmm.attribution import PnLAttribution
+
+    bad_attr = PnLAttribution.zeros(2)
+    bad_attr.exact_total_pnl[1] = np.nan
+    with pytest.raises(AssertionError):
+        bad_attr.assert_conservation(tol=1e-12)
+
+    strikes = default_strikes(100.0, 5, 0.10)
+    p = simulate_market_paths(MarketConfig(strikes=strikes, n_steps=10), n_paths=3, seed=17)
+
+    # Injecting NaN forward fails fast instead of silently passing conservation/no-arb
+    f_nan = p.forwards.copy()
+    f_nan[1, 5] = np.nan
+    p_nan = type(p)(
+        f_nan, p.atm_ivs, p.strike_vols, p.regimes, p.inst_vols, p.jump_sizes,
+        p.ttms, p.strikes, p.ref_half_spreads, p.dt_years, p.rate,
+    )
+    with pytest.raises(ValueError):
+        run_simulation(p_nan, PolicyConfig(name="full_desk"), FlowConfig(alpha_informed=0.0), seed=1, verify_quotes_no_arb=True)
+
+    # Huge lot_size=1e5 and extreme rate=15.0 conserve P&L without false ULP failures
+    r_big = run_simulation(p, PolicyConfig(name="fixed_interval"), FlowConfig(lot_size=1e5, alpha_informed=0.0), seed=2)
+    assert np.all(np.isfinite(r_big.attribution.exact_total_pnl))
+
+    p_hi_r = simulate_market_paths(
+        MarketConfig(strikes=strikes, ttm0=1.0, dt_years=1.0 / 50.0, n_steps=30, rate=15.0, regime_mode="calm"),
+        n_paths=4,
+        seed=19,
+    )
+    r_hi_r = run_simulation(p_hi_r, PolicyConfig(name="fixed_interval"), FlowConfig(alpha_informed=0.0), seed=3)
+    assert np.all(np.isfinite(r_hi_r.attribution.exact_total_pnl))
+
+    # Fractional lot_size where total fills < 1.0 computes exact informed_fill_share
+    r_frac = run_simulation(
+        p, PolicyConfig(name="fixed_interval"), FlowConfig(lot_size=0.001, alpha_informed=0.5, base_arrival_rate=0.5), seed=4
+    )
+    tot = float(np.sum(r_frac.total_option_fills))
+    inf = float(np.sum(r_frac.informed_option_fills))
+    assert 0.0 < tot < 1.0
+    assert np.isclose(r_frac.summary_metrics()["informed_fill_share"], inf / tot, rtol=1e-12)
+
+
+def test_bayesian_single_fill_neutrality_overflow_and_config_guards() -> None:
+    """Single-fill steps carry zero dispersion bias, huge lots stay finite, and invalid configs raise."""
+    dt = (15.0 / 60.0) / (24.0 * 365.0)
+    est = BayesianToxicityEstimator(n_paths=1, dt_years=dt)
+    vega = np.full((1, 6), 10.0)
+    mid = np.full((1, 6), 5.0)
+    dq_b = np.zeros((1, 6))
+    dq_s = np.zeros((1, 6))
+    dq_s[0, 0] = 1.0
+
+    for _ in range(20):
+        est.update_flow(dq_b, dq_s, vega, mid, lot_size=1.0)
+    assert np.isclose(est.p_toxic[0], est.cfg.init_p_toxic, rtol=1e-12, atol=1e-12)
+
+    # Overflow guard: lot_size=1e160 must never produce NaN
+    est_big = BayesianToxicityEstimator(n_paths=1, dt_years=dt)
+    est_big.update_flow(dq_b, dq_s * 3e160, vega, mid, lot_size=1e160)
+    assert np.isfinite(est_big.p_toxic[0])
+
+    # Equal sigma_calm == sigma_stress with infinite log_ret must remain finite
+    est_eq = BayesianToxicityEstimator(n_paths=1, dt_years=dt, cfg=EstimatorConfig(sigma_calm=0.5, sigma_stress=0.5))
+    est_eq.update_market(np.array([np.inf]), mid, np.ones(6))
+    assert np.isfinite(est_eq.p_regime[0])
+
+    for bad_dt in (0.0, -1e-4, float("nan")):
+        with pytest.raises(ValueError):
+            BayesianToxicityEstimator(n_paths=1, dt_years=bad_dt)
+    for bad_cfg in (
+        EstimatorConfig(sigma_calm=0.0),
+        EstimatorConfig(sigma_stress=-0.5),
+        EstimatorConfig(toxic_flow_std=0.0),
+        EstimatorConfig(markout_noise_std=0.0),
+    ):
+        with pytest.raises(ValueError):
+            BayesianToxicityEstimator(n_paths=1, dt_years=dt, cfg=bad_cfg)
+
+
+def test_whalley_wilmott_overflow_and_desk_quote_no_cross_fair_guards() -> None:
+    """WW band avoids gamma^2 overflow and validates inputs; desk quotes never cross fair under tiny/wide spreads."""
+    from optmm.policies import compute_desk_quotes
+    from optmm.pricing import price_full_chain
+
+    b_huge = compute_whalley_wilmott_band(
+        np.array([100.0]), 100.0, np.array([1e160]), tx_cost_rate=2e-4, risk_aversion=0.08, ttm=0.1
+    )
+    assert np.isfinite(b_huge[0]) and b_huge[0] > 0.0
+
+    for bad in (
+        {"f0": 0.0, "min_band": 0.02, "risk_aversion": 0.1},
+        {"f0": -100.0, "min_band": 0.02, "risk_aversion": 0.1},
+        {"f0": 100.0, "min_band": -0.1, "risk_aversion": 0.1},
+        {"f0": 100.0, "min_band": 0.02, "risk_aversion": 0.0},
+    ):
+        with pytest.raises(ValueError):
+            compute_whalley_wilmott_band(np.array([100.0]), port_gamma=np.array([0.5]), tx_cost_rate=2e-4, ttm=0.1, **bad)
+
+    # Tight real half-spread (atm_h_vol < 1e-4) and large base_spread_mult (> 8.0) must never cross fair
+    strikes = np.array([90.0, 100.0, 110.0])
+    f = np.array([100.0])
+    vols = np.array([[0.50, 0.50, 0.50]])
+    ch = price_full_chain(f, strikes, 1.0, vols, rate=0.0)
+    pos = np.full((1, 6), -50.0)
+    for ref_hs, base_mult in ((np.full(6, 1e-3), 1.0), (np.full(6, 0.20), 15.0)):
+        qd = compute_desk_quotes(
+            policy=PolicyConfig(name="full_desk", base_spread_mult=base_mult),
+            forward=f,
+            strikes=strikes,
+            ttm=1.0,
+            base_vols=vols,
+            market_chain=ch,
+            ref_half_spreads=ref_hs,
+            option_pos=pos,
+            vega_limit=100.0,
+            gamma_limit=1.0,
+            p_stress=np.array([0.9]),
+            vega_pressure=np.array([1.0]),
+            rate=0.0,
+            p_regime=np.array([0.2]),
+            p_toxic=np.array([0.9]),
+        )
+        assert np.all(qd.bid <= ch.price + 1e-10)
+        assert np.all(qd.ask >= ch.price - 1e-10)

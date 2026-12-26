@@ -683,7 +683,7 @@ def plot_experiment_5(exp5: dict[str, Any], fig_dir: Path) -> Path:
     ax = axes[1, 1]
     pure_sd = exp5["pure_sticky_delta_rho0"]
     categories = [
-        "Pure Sticky-Δ\n(ρ=0, b₁=-0.65)",
+        "Pure Sticky-Δ\n(ρ=0, b₁=-0.65,\nξᵥ=0.6)",
         "Sticky-Δ\n(ρ=-0.4)",
         "Sticky-Δ\n(ρ=-0.7)",
         "Sticky-Strike\n(ρ=-0.4)",
@@ -796,16 +796,21 @@ def plot_experiment_6(exp6: dict[str, Any], fig_dir: Path) -> Path:
         alpha=0.12,
         label="Strict Calendar Gap w₂ ≥ w₁",
     )
+    total_single_arb = int(sum(p["single_slice_arb_violations"] for p in exp6["policies"].values()))
+    total_cal_arb = int(sum(p["calendar_arb_violations"] for p in exp6["policies"].values()))
+    total_arb = total_single_arb + total_cal_arb
     ax.set_xlabel("Strike Moneyness (K / F₀ − 1) (%)")
     ax.set_ylabel("Total Implied Variance w(k, T) = σ²T (×10⁻²)")
-    ax.set_title("A. Calendar No-Arb Verified: w(k, 30d) ≥ w(k, 7d) (0 Violations)")
+    ax.set_title(
+        f"A. Calendar No-Arb Verified: w(k, {snap['ttm_back_days']:.0f}d) ≥ w(k, {snap['ttm_front_days']:.0f}d) ({total_arb} Violations)"
+    )
     y_lo, y_hi = ax.get_ylim()
     ax.set_ylim(0.0, y_hi * 1.24)
     ax.legend(handles=[l1[0], l2[0], l3[0], l4[0]], loc="upper center", ncol=2, fontsize=7.6)
     ax.text(
         0.03,
         0.06,
-        f"Global min(w₂ − w₁) = {snap['min_calendar_var_gap']:.2e} ≥ 0\nSingle-slice & calendar arb = 0 / 100%",
+        f"Global min(w₂ − w₁) = {snap['min_calendar_var_gap']:.2e} ≥ 0\nSingle-slice arb = {total_single_arb}, calendar arb = {total_cal_arb}",
         transform=ax.transAxes,
         fontsize=7.8,
         bbox={"boxstyle": "round,pad=0.3", "facecolor": "#F7F7F7", "edgecolor": "#CCCCCC"},
@@ -926,14 +931,25 @@ def plot_experiment_6(exp6: dict[str, Any], fig_dir: Path) -> Path:
         ("gamma_pnl", "Gamma", "#D62728"),
         ("theta_pnl", "Theta", "#1F77B4"),
         ("vega_pnl", "Vega MTM", "#9467BD"),
+        ("delta_pnl", "Delta", "#FF7F0E"),
+        ("higher_order_combined", "Vanna+Volga+Res", "#7F7F7F"),
         ("mean_underlying_tx_cost", "Spot TxCost", "#8C564B"),
         ("mean_option_hedge_spread_cost", "Back Opt Cost", "#E7298A"),
     ]
     x = np.arange(len(show_pols))
-    w = 0.13
+    w = 0.095
+    n_b = len(buckets)
     for bi, (bk, bl, bc) in enumerate(buckets):
-        vals = [exp6["policies"][p][bk] for p in show_pols]
-        ax.bar(x + (bi - 2.5) * w, vals, width=w * 0.92, color=bc, label=bl, alpha=0.88)
+        if bk == "higher_order_combined":
+            vals = [
+                exp6["policies"][p]["vanna_pnl"]
+                + exp6["policies"][p]["volga_pnl"]
+                + exp6["policies"][p]["higher_order_residual"]
+                for p in show_pols
+            ]
+        else:
+            vals = [exp6["policies"][p][bk] for p in show_pols]
+        ax.bar(x + (bi - 0.5 * (n_b - 1)) * w, vals, width=w * 0.92, color=bc, label=bl, alpha=0.88)
     tots = [exp6["policies"][p]["exact_total_pnl"] for p in show_pols]
     ax.scatter(x, tots, color="#111111", marker="o", s=44, zorder=6, label="Exact Total P&L")
     ax.axhline(0.0, color="#333333", linewidth=0.9)
@@ -942,8 +958,8 @@ def plot_experiment_6(exp6: dict[str, Any], fig_dir: Path) -> Path:
     ax.set_ylabel("Mean P&L Component (USD)")
     ax.set_title("D. Exact 2-Expiry P&L Attribution (Conservation < 1e-12)")
     y_lo, y_hi = ax.get_ylim()
-    ax.set_ylim(y_lo, y_hi + 0.30 * (y_hi - y_lo))
-    ax.legend(ncol=4, fontsize=7.2, loc="upper center")
+    ax.set_ylim(y_lo, y_hi + 0.34 * (y_hi - y_lo))
+    ax.legend(ncol=3, fontsize=7.0, loc="upper center")
 
     fig.suptitle(
         f"Experiment 6: Two-Expiry Calendar Book (7d Front + 30d Back) & Cross-Expiry Gamma/Vega Hedging (N = {exp6['n_paths']} Paths)",

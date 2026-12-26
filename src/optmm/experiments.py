@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import time
 from dataclasses import asdict, dataclass
@@ -145,6 +146,7 @@ def run_experiment_2(n_paths: int = 1000, seed: int = 202) -> dict[str, Any]:
             flow_cfg=flow_cfg,
             estimator_cfg=est_cfg,
             seed=seed + 77,
+            verify_quotes_no_arb=True,
         )
         m = sim.summary_metrics()
         m["param"] = float(k)
@@ -158,6 +160,7 @@ def run_experiment_2(n_paths: int = 1000, seed: int = 202) -> dict[str, Any]:
             flow_cfg=flow_cfg,
             estimator_cfg=est_cfg,
             seed=seed + 77,
+            verify_quotes_no_arb=True,
         )
         m = sim.summary_metrics()
         m["param"] = float(g)
@@ -169,6 +172,7 @@ def run_experiment_2(n_paths: int = 1000, seed: int = 202) -> dict[str, Any]:
         flow_cfg=flow_cfg,
         estimator_cfg=est_cfg,
         seed=seed + 77,
+        verify_quotes_no_arb=True,
     ).summary_metrics()
 
     return {
@@ -255,6 +259,7 @@ def run_experiment_3(n_paths: int = 1000, seed: int = 303) -> dict[str, Any]:
         flow_cfg=FlowConfig(alpha_informed=0.30, uninformed_buy_bias=0.05),
         estimator_cfg=est_cfg,
         seed=seed + 555,
+        verify_quotes_no_arb=True,
         record_trace=True,
     )
     assert diag_sim.trace is not None
@@ -298,7 +303,7 @@ def run_experiment_4(
     for idx, key in enumerate(("BTC_4DEC26", "ETH_4DEC26")):
         ds = datasets[key]
 
-        # Part 4A: 70-minute live historical smile replay (10s bars, 420 steps)
+        # Part 4A: 70-minute live historical smile replay (10s bars, 419 steps)
         replay_paths = build_deribit_replay_paths(ds, n_paths=n_replay_paths)
         replay_flow = FlowConfig(
             alpha_informed=0.25,
@@ -480,8 +485,24 @@ def run_experiment_5(n_paths: int = 1000, seed: int = 505) -> dict[str, Any]:
                     dt_years=paths.dt_years,
                     rate=paths.rate,
                 )
-                tr_bs = run_simulation(single_p, policies["fixed_bs"], flow_cfg, est_cfg, seed=seed + 777, record_trace=True)
-                tr_sh = run_simulation(single_p, policies["fixed_shadow"], flow_cfg, est_cfg, seed=seed + 777, record_trace=True)
+                tr_bs = run_simulation(
+                    single_p,
+                    policies["fixed_bs"],
+                    flow_cfg,
+                    est_cfg,
+                    seed=seed + 777,
+                    verify_quotes_no_arb=True,
+                    record_trace=True,
+                )
+                tr_sh = run_simulation(
+                    single_p,
+                    policies["fixed_shadow"],
+                    flow_cfg,
+                    est_cfg,
+                    seed=seed + 777,
+                    verify_quotes_no_arb=True,
+                    record_trace=True,
+                )
                 assert tr_bs.trace is not None and tr_sh.trace is not None
                 assert tr_sh.trace.shadow_beta_level is not None and tr_sh.trace.shadow_lambda_slide is not None
                 diag_traces[dyn] = {
@@ -757,3 +778,35 @@ def run_all_experiments(
         "exp6": exp6,
         "elapsed_seconds": elapsed,
     }
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entry point for running Experiments 1-6 and rendering publication figures."""
+    from optmm.plotting import render_all_figures
+
+    parser = argparse.ArgumentParser(description="Run optmm Monte Carlo experiments and generate figures.")
+    parser.add_argument("--output-dir", type=Path, default=Path("results"), help="Output directory for JSON and figures")
+    parser.add_argument("--n-paths", type=int, default=1000, help="Number of Monte Carlo paths for Exps 1-3, 4B, 5, 6")
+    parser.add_argument("--n-replay", type=int, default=500, help="Number of flow paths for Exp 4A live replay")
+    args = parser.parse_args(argv)
+
+    if args.n_paths <= 0:
+        parser.error(f"--n-paths must be strictly positive, got {args.n_paths}")
+    if args.n_replay <= 0:
+        parser.error(f"--n-replay must be strictly positive, got {args.n_replay}")
+
+    scale = ExperimentScale(
+        n_exp1=args.n_paths,
+        n_exp2=args.n_paths,
+        n_exp3=args.n_paths,
+        n_exp4_replay=args.n_replay,
+        n_exp4_mc=args.n_paths,
+        n_exp5=args.n_paths,
+        n_exp6=args.n_paths,
+    )
+
+    results = run_all_experiments(output_dir=args.output_dir, scale=scale)
+    figs = render_all_figures(results, fig_dir=args.output_dir / "figures")
+    print("Generated figures:")
+    for p in figs:
+        print(f"  - {p} ({p.stat().st_size / 1024:.1f} KB)")

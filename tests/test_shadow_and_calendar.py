@@ -538,3 +538,135 @@ def test_calendar_near_expiry_and_crossed_quote_validation() -> None:
         count_calendar_no_arbitrage_violations(
             strikes, f, 30.0 / 365.0, 7.0 / 365.0, vf, vb, ch_f.price, ch_b.price, rate=0.05
         )
+
+
+def test_shadow_delta_rls_zero_prior_and_extreme_return_safety() -> None:
+    """ShadowDeltaEstimator avoids 0/0 NaN with prior_var_bars=0 and does not freeze on huge returns."""
+    from optmm.estimator import ShadowDeltaConfig
+
+    strikes = default_strikes(100.0, 5, 0.10)
+    v0 = np.full((1, 5), 0.50)
+    est = ShadowDeltaEstimator(n_paths=1, dt_years=1e-4, cfg=ShadowDeltaConfig(prior_var_bars=0.0))
+    est.seed_initial_smile(strikes, v0)
+    est.update(np.array([0.0]), strikes, v0)
+    assert np.isfinite(est.beta_level[0]) and float(est.beta_level[0]) == 0.0
+
+    # Extreme/infinite return must not permanently overflow var_r to inf
+    est.update(np.array([1e200]), strikes, v0 + 0.02)
+    assert np.isfinite(est.var_r[0]) and np.isfinite(est.beta_level[0])
+    est.update(np.array([-0.02]), strikes, v0 + 0.04)
+    assert np.isfinite(est.beta_level[0]) and abs(float(est.beta_level[0])) > 0.0
+
+
+def test_calendar_shadow_delta_deep_otm_guard_nan_and_book_limits() -> None:
+    """Calendar engine honors use_shadow_delta, skips ineffective deep-OTM back straddles, and flags NaN."""
+    from optmm.calendar import _compute_calendar_quotes, _execute_back_straddle_hedge
+
+    strikes = default_strikes(100.0, 7, 0.12)
+    f = np.array([100.0])
+    vf = np.full((1, 7), 0.50)
+    vb = np.full((1, 7), 0.50)
+    ch_f = price_full_chain(f, strikes, 7.0 / 365.0, vf, rate=0.0)
+    ch_b = price_full_chain(f, strikes, 30.0 / 365.0, vb, rate=0.0)
+
+    # 1. Calendar validator flags NaN and rejects negative ttm_front
+    bad_mid = ch_f.price.copy()
+    bad_mid[0, 0] = np.nan
+    assert count_calendar_no_arbitrage_violations(strikes, f, 7.0 / 365.0, 30.0 / 365.0, vf, vb, bad_mid, ch_b.price) == 1
+    with pytest.raises(ValueError):
+        count_calendar_no_arbitrage_violations(strikes, f, -0.01, 0.05, vf, vb, ch_f.price, ch_b.price)
+
+    # 2. Invalid hedge_target_frac >= 1.0 raises ValueError
+    cfg = CalendarMarketConfig(strikes=strikes, n_steps=30, regime_mode="vol_jump")
+    paths = simulate_calendar_market_paths(cfg, n_paths=8, seed=701)
+    with pytest.raises(ValueError):
+        run_calendar_simulation(
+            paths,
+            CalendarPolicyConfig(enable_calendar_hedge=True, hedge_target_frac=1.2),
+            FlowConfig(alpha_informed=0.0),
+        )
+
+    # 3. use_shadow_delta=True actively changes underlying hedge trajectory while conserving P&L
+    r_bs = run_calendar_simulation(
+        paths,
+        CalendarPolicyConfig(
+            label="bs",
+            base_policy=PolicyConfig(name="fixed_interval", hedge_tx_cost_bps=2.0, use_shadow_delta=False),
+            enable_calendar_hedge=True,
+        ),
+        FlowConfig(alpha_informed=0.10, uninformed_buy_bias=0.08),
+        seed=702,
+        verify_no_arb=True,
+    )
+    r_sh = run_calendar_simulation(
+        paths,
+        CalendarPolicyConfig(
+            label="sh",
+            base_policy=PolicyConfig(name="fixed_interval", hedge_tx_cost_bps=2.0, use_shadow_delta=True),
+            enable_calendar_hedge=True,
+        ),
+        FlowConfig(alpha_informed=0.10, uninformed_buy_bias=0.08),
+        seed=702,
+        verify_no_arb=True,
+    )
+    assert r_sh.attribution.max_conservation_error < 1e-12
+    assert r_sh.single_slice_arb_violations == 0 and r_sh.calendar_arb_violations == 0
+    assert not np.allclose(r_sh.final_underlying_pos, r_bs.final_underlying_pos)
+
+    # 4. Deep-OTM back straddle guard skips trading instead of paying max spread for ~0 gamma/vega
+    f_far = np.array([170.0])
+    ch_f_far = price_full_chain(f_far, strikes, 7.0 / 365.0, np.full((1, 7), 0.15))
+    ch_b_far = price_full_chain(f_far, strikes, 30.0 / 365.0, np.full((1, 7), 0.15))
+    pos_f_short = np.zeros((1, 14))
+    pos_f_short[0, 6] = -50.0
+    pos_b_zero = np.zeros((1, 14))
+    atm_g_b0 = float(ch_b.gamma[0, 3])
+    atm_v_b0 = float(ch_b.vega[0, 3])
+    # Force a gamma breach via synthetic front position gamma check by using tiny gamma_thresh
+    _, _, q_str = _execute_back_straddle_hedge(
+        cal_policy=CalendarPolicyConfig(enable_calendar_hedge=True),
+        forward=f_far,
+        strikes=strikes,
+        chain_front=ch_f_far,
+        chain_back=ch_b_far,
+        ref_hs_back=np.ones(14),
+        pos_front=pos_f_short,
+        pos_back=pos_b_zero,
+        gamma_thresh=1e-30,
+        vega_thresh=1e-30,
+        min_straddle_gamma=0.05 * 2.0 * atm_g_b0,
+        min_straddle_vega=0.05 * 2.0 * atm_v_b0,
+    )
+    assert float(q_str[0]) == 0.0
+
+    # 5. Combined 2-expiry book limits do not pull front asks when hedged by long back options
+    pos_f_s = np.zeros((1, 14))
+    pos_b_l = np.zeros((1, 14))
+    pos_f_s[0, 3] = -25.0  # short front ATM calls
+    ratio_v = float(ch_f.vega[0, 3] / ch_b.vega[0, 3])
+    pos_b_l[0, 3] = 25.0 * ratio_v  # fully vega-hedged with back ATM calls
+    _, _, _, aen_f, _, _, _, _, _, _ = _compute_calendar_quotes(
+        policy=PolicyConfig(name="full_desk", use_bayesian_filter=False),
+        forward=f,
+        strikes=strikes,
+        ttm_front=7.0 / 365.0,
+        ttm_back=30.0 / 365.0,
+        vols_front=vf,
+        vols_back=vb,
+        chain_front=ch_f,
+        chain_back=ch_b,
+        ref_hs_front=np.full(14, 0.15),
+        ref_hs_back=np.full(14, 0.25),
+        pos_front=pos_f_s,
+        pos_back=pos_b_l,
+        vega_limit_front=20.0 * float(ch_f.vega[0, 3]),
+        gamma_limit_front=20.0 * float(ch_f.gamma[0, 3]),
+        vega_limit_back=20.0 * float(ch_b.vega[0, 3]),
+        gamma_limit_back=20.0 * float(ch_b.gamma[0, 3]),
+        p_stress=np.array([0.1]),
+        vega_pressure=np.array([0.0]),
+        rate=0.0,
+        p_regime=np.array([0.1]),
+        p_toxic=np.array([0.1]),
+    )
+    assert bool(np.all(aen_f))

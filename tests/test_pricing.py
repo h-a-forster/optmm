@@ -152,6 +152,8 @@ def test_extreme_strikes_and_maturities_greeks(
 
         assert np.isclose(val.delta, (vp_f.price - vm_f.price) / (2 * df), rtol=1e-6, atol=1e-9)
         assert np.isclose(val.gamma, (vp_f.delta - vm_f.delta) / (2 * df), rtol=1e-6, atol=1e-9)
+        assert np.isclose(val.vega, (vp_s.price - vm_s.price) / (2 * ds), rtol=1e-6, atol=1e-8)
+        assert np.isclose(val.theta, -(vp_t.price - vm_t.price) / (2 * dt), rtol=1e-6, atol=1e-6 * forward)
         assert np.isclose(val.vanna, (vp_s.delta - vm_s.delta) / (2 * ds), rtol=1e-6, atol=1e-8)
         assert np.isclose(val.volga, (vp_s.vega - vm_s.vega) / (2 * ds), rtol=1e-6, atol=1e-8)
         assert np.isclose(val.charm, -(vp_t.delta - vm_t.delta) / (2 * dt), rtol=1e-6, atol=1e-6)
@@ -207,3 +209,152 @@ def test_enforce_arbitrage_free_smile_eliminates_far_wing_monotonicity_violation
     clean_vols = enforce_arbitrage_free_smile(forward, strikes, ttm, raw_vols, atm_iv, rate=0.0)
     clean_chain = price_full_chain(forward, strikes, ttm, clean_vols, rate=0.0)
     assert check_chain_no_arbitrage(strikes, float(forward[0]), ttm, clean_chain.price[0], rate=0.0).all_passed
+
+
+def test_deep_otm_put_delta_no_cancellation_and_broadcasting() -> None:
+    """Deep OTM put delta avoids 1 - ndtr(-d1) cancellation, and price_full_chain broadcasts 1D F + 1D vols."""
+    from scipy.special import ndtr
+
+    f, k, ttm, sigma, rate = 100.0, 30.0, 30.0 / 365.0, 0.50, 0.05
+    put = black76_price_and_greeks(f, k, ttm, sigma, False, rate=rate)
+    call = black76_price_and_greeks(f, k, ttm, sigma, True, rate=rate)
+    disc = float(np.exp(-rate * ttm))
+    d1 = (np.log(f / k) + 0.5 * sigma * sigma * ttm) / (sigma * np.sqrt(ttm))
+    expected_put_delta = -disc * float(ndtr(-d1))
+    assert expected_put_delta < 0.0
+    assert np.isclose(float(put.delta), expected_put_delta, rtol=1e-12, atol=0.0)
+    assert np.isclose(float(call.delta - put.delta), disc, rtol=1e-14, atol=1e-14)
+
+    # 1D forwards (N,) with shared 1D strike_vols (K,) -> (N, 2K)
+    ch = price_full_chain(np.array([95.0, 100.0, 105.0]), np.array([90.0, 100.0, 110.0]), 0.1, np.array([0.5, 0.5, 0.5]))
+    assert ch.price.shape == (3, 6)
+
+
+def test_black76_exact_expiry_zero_vol_and_domain_guards() -> None:
+    """T=0 and sigma=0 return exact intrinsic settlement with zero phantom time value; invalid inputs raise."""
+    atm_exp = black76_price_and_greeks(60000.0, 60000.0, 0.0, 0.80, True, rate=0.05)
+    assert float(atm_exp.price) == 0.0
+    assert float(atm_exp.delta) == 0.5
+    assert float(atm_exp.gamma) == 0.0
+    assert float(atm_exp.theta) == 0.0
+
+    itm_zv = black76_price_and_greeks(105.0, 100.0, 0.25, 0.0, True, rate=0.04)
+    disc = float(np.exp(-0.04 * 0.25))
+    assert np.isclose(float(itm_zv.price), disc * 5.0, rtol=1e-14)
+    assert np.isclose(float(itm_zv.delta), disc, rtol=1e-14)
+    assert np.isclose(float(itm_zv.theta), 0.04 * float(itm_zv.price), rtol=1e-14)
+    assert float(itm_zv.gamma) == 0.0
+
+    # Ultra-short positive T=1e-12 is not clamped to MIN_T=1e-10
+    p_tiny = float(black76_price_and_greeks(100.0, 100.0, 1e-12, 0.50, True).price)
+    iv_tiny = implied_vol_black76(p_tiny, 100.0, 100.0, 1e-12, True)
+    assert np.isclose(iv_tiny, 0.50, rtol=1e-8)
+
+    for bad_kwargs in (
+        {"forward": -100.0, "strike": 100.0, "ttm": 0.1, "sigma": 0.5},
+        {"forward": 100.0, "strike": 0.0, "ttm": 0.1, "sigma": 0.5},
+        {"forward": 100.0, "strike": 100.0, "ttm": -0.1, "sigma": 0.5},
+        {"forward": 100.0, "strike": 100.0, "ttm": 0.1, "sigma": -0.2},
+        {"forward": float("nan"), "strike": 100.0, "ttm": 0.1, "sigma": 0.5},
+    ):
+        with pytest.raises(ValueError):
+            black76_price_and_greeks(is_call=True, **bad_kwargs)
+
+
+def test_implied_vol_deep_otm_and_invalid_edge_cases() -> None:
+    """IV inversion stays accurate down to deep OTM 1e-17 prices and rejects NaN/invalid/unconverged inputs."""
+    for strike in (160.0, 170.0, 180.0):
+        p = float(black76_price_and_greeks(100.0, strike, 7.0 / 365.0, 0.50, True).price)
+        iv = implied_vol_black76(p, 100.0, strike, 7.0 / 365.0, True)
+        assert abs(iv - 0.50) < 1e-8
+
+    with pytest.raises(ValueError):
+        implied_vol_black76(float("nan"), 100.0, 100.0, 0.1, True)
+    with pytest.raises(ValueError):
+        implied_vol_black76(5.0, 100.0, 100.0, float("nan"), True)
+    with pytest.raises(ValueError):
+        implied_vol_black76(-10.0, 100.0, 100.0, 0.0, True)
+    with pytest.raises(ValueError):
+        implied_vol_black76(5.0, 100.0, 80.0, 0.0, True)
+    # Ultra-high-vol quote (sigma ~ 1041) solves accurately instead of silently capping at 40
+    iv_extreme = implied_vol_black76(100.0 - 1e-6, 100.0, 100.0, 1e-4, True)
+    p_re = float(black76_price_and_greeks(100.0, 100.0, 1e-4, iv_extreme, True).price)
+    assert abs(p_re - (100.0 - 1e-6)) < 1e-7
+    # Unreachable price requiring sigma > 1e4 raises ValueError instead of silently capping
+    with pytest.raises(ValueError):
+        implied_vol_black76(99.999, 100.0, 100.0, 1e-10, True)
+
+
+def test_no_arb_validators_catch_nan_bounds_nonadjacent_synthetic_and_btc_butterfly() -> None:
+    """No-arb validators reject NaN, price-bound violations, non-adjacent & synthetic butterflies, and bad strikes."""
+    from optmm.pricing import compute_quoted_smile_slope
+
+    strikes = np.array([90.0, 100.0, 110.0, 120.0])
+    f = 100.0
+    ttm = 30.0 / 365.0
+    rate = 0.05
+    ch = price_full_chain(f, strikes, ttm, np.array([0.55, 0.50, 0.50, 0.52]), rate=rate)
+    hs = np.full(8, 0.25)
+    bids = np.maximum(ch.price - hs, 0.0)
+    asks = ch.price + hs
+
+    # 1. NaN must fail both scalar and vectorized checkers
+    nan_bids = bids.copy()
+    nan_bids[0] = np.nan
+    assert not check_chain_no_arbitrage(strikes, f, ttm, ch.price, nan_bids, asks, rate=rate).all_passed
+    assert count_chain_no_arbitrage_violations(strikes, np.array([f]), ttm, ch.price[None, :], nan_bids[None, :], asks[None, :], rate=rate) == 1
+
+    # 2. Negative bid / ask below intrinsic / bid above upper bound
+    neg_bid = bids.copy()
+    neg_bid[2] = -1.0
+    assert not check_chain_no_arbitrage(strikes, f, ttm, ch.price, neg_bid, asks, rate=rate).all_passed
+    assert count_chain_no_arbitrage_violations(strikes, np.array([f]), ttm, ch.price[None, :], neg_bid[None, :], asks[None, :], rate=rate) == 1
+
+    hi_bid = bids.copy()
+    hi_ask = asks.copy()
+    hi_bid[0] = f + 10.0
+    hi_ask[0] = f + 12.0
+    assert not check_chain_no_arbitrage(strikes, f, ttm, ch.price, hi_bid, hi_ask, rate=rate).all_passed
+    assert count_chain_no_arbitrage_violations(strikes, np.array([f]), ttm, ch.price[None, :], hi_bid[None, :], hi_ask[None, :], rate=rate) == 1
+
+    # 3. Non-adjacent vertical arbitrage (c_bid[2] > c_ask[0] with wide spread at K=100)
+    nv_bid = bids.copy()
+    nv_ask = asks.copy()
+    nv_ask[1] += 20.0
+    nv_bid[1] = 0.0
+    nv_bid[2] = nv_ask[0] + 0.50
+    nv_ask[2] = nv_bid[2] + 0.50
+    assert not check_chain_no_arbitrage(strikes, f, ttm, ch.price, nv_bid, nv_ask, rate=rate).all_passed
+    assert count_chain_no_arbitrage_violations(strikes, np.array([f]), ttm, ch.price[None, :], nv_bid[None, :], nv_ask[None, :], rate=rate) == 1
+
+    # 4. Mixed Call/Put synthetic butterfly arbitrage on 3 strikes
+    k3 = np.array([90.0, 100.0, 110.0])
+    ch3 = price_full_chain(f, k3, ttm, np.array([0.55, 0.50, 0.52]), rate=rate)
+    b3 = np.maximum(ch3.price - 0.50, 0.0)
+    a3 = ch3.price + 0.50
+    # Make synthetic call ask at K=90 (via P_ask(90) + D*(F-90)) cheap enough to violate 0.5*C_eff_ask(90) - C_bid(100) + 0.5*C_ask(110) < 0
+    disc = float(np.exp(-rate * ttm))
+    b3[1] = ch3.price[1] + 0.25
+    a3[1] = b3[1] + 0.25
+    a3[3] = max(0.0, (2.0 * b3[1] - a3[2] - 0.50) - disc * (f - k3[0]))
+    b3[3] = max(0.0, a3[3] - 0.10)
+    assert not check_chain_no_arbitrage(k3, f, ttm, ch3.price, b3, a3, rate=rate).all_passed
+    assert count_chain_no_arbitrage_violations(k3, np.array([f]), ttm, ch3.price[None, :], b3[None, :], a3[None, :], rate=rate) == 1
+
+    # 5. Unsorted / duplicate strikes raise ValueError
+    with pytest.raises(ValueError):
+        compute_quoted_smile_slope(np.array([100.0, 100.0, 110.0]), np.array([0.5, 0.5, 0.5]))
+    with pytest.raises(ValueError):
+        check_chain_no_arbitrage(np.array([110.0, 90.0, 100.0]), f, ttm, ch3.price)
+
+    # 6. ArbitrageCheckResult respects custom caller tol at large forward scale
+    ch_big = price_full_chain(1e7, np.array([9e6, 1e7, 1.1e7]), ttm, np.array([0.5, 0.5, 0.5]), rate=rate)
+    assert check_chain_no_arbitrage(np.array([9e6, 1e7, 1.1e7]), 1e7, ttm, ch_big.price, rate=rate, tol=1e-6).all_passed
+
+    # 7. BTC-scale butterfly arbitrage is repaired consistently by enforce_arbitrage_free_smile
+    k_btc = np.array([58000.0, 60000.0, 62000.0])
+    f_btc = np.array([60000.0])
+    v_bad = np.array([[0.50, 0.80, 0.50]])
+    v_fix = enforce_arbitrage_free_smile(f_btc, k_btc, ttm, v_bad, np.array([0.50]), rate=0.0)
+    ch_fix = price_full_chain(f_btc, k_btc, ttm, v_fix, rate=0.0)
+    assert count_chain_no_arbitrage_violations(k_btc, f_btc, ttm, ch_fix.price, ch_fix.price, ch_fix.price) == 0

@@ -70,10 +70,30 @@ class PnLAttribution:
     def max_conservation_error(self) -> float:
         return float(np.max(np.abs(self.decomposed_sum - self.exact_total_pnl)))
 
+    @property
+    def gross_component_magnitude(self) -> float:
+        """Maximum per-path L1 norm of attribution components (for ULP-aware tolerance scaling)."""
+        gross = (
+            np.abs(self.spread_edge)
+            + np.abs(self.delta_pnl)
+            + np.abs(self.gamma_pnl)
+            + np.abs(self.theta_pnl)
+            + np.abs(self.vega_pnl)
+            + np.abs(self.vanna_pnl)
+            + np.abs(self.volga_pnl)
+            + np.abs(self.financing_pnl)
+            + np.abs(self.hedge_tx_cost)
+            + np.abs(self.higher_order_residual)
+        )
+        return float(np.max(gross))
+
     def assert_conservation(self, tol: float = 1e-12) -> None:
         """Assert that the P&L conservation law holds within ``tol`` on 100% of paths."""
-        err = self.max_conservation_error
-        if err > tol:
+        decomp = self.decomposed_sum
+        if not (np.all(np.isfinite(self.exact_total_pnl)) and np.all(np.isfinite(decomp))):
+            raise AssertionError("P&L conservation law violated: non-finite (NaN/Inf) P&L detected")
+        err = float(np.max(np.abs(decomp - self.exact_total_pnl)))
+        if not np.isfinite(err) or err > tol:
             raise AssertionError(
                 f"P&L conservation law violated: max |sum(components) - exact_total| = {err:.3e} > {tol:.3e}"
             )

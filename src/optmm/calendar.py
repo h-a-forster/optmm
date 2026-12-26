@@ -8,7 +8,7 @@ import numpy as np
 
 from optmm.attribution import PnLAttribution
 from optmm.engine import _neumaier_add
-from optmm.estimator import BayesianToxicityEstimator, EstimatorConfig
+from optmm.estimator import BayesianToxicityEstimator, EstimatorConfig, ShadowDeltaEstimator
 from optmm.flow import (
     FlowConfig,
     PrecomputedSignals,
@@ -149,8 +149,8 @@ def simulate_calendar_market_paths(
     seed: int = 606,
 ) -> CalendarMarketPaths:
     """Simulate a 2-expiry option market enforcing single-slice AND calendar total-variance no-arb."""
-    if cfg.ttm_back0 <= cfg.ttm_front0:
-        raise ValueError("ttm_back0 must strictly exceed ttm_front0")
+    if not (np.isfinite(cfg.ttm_front0) and np.isfinite(cfg.ttm_back0)) or cfg.ttm_front0 <= 0.0 or cfg.ttm_back0 <= cfg.ttm_front0:
+        raise ValueError(f"Expected 0 < ttm_front0 ({cfg.ttm_front0}) < ttm_back0 ({cfg.ttm_back0})")
 
     rng = np.random.default_rng(seed)
     m = cfg.n_steps
@@ -403,8 +403,10 @@ class CalendarSimulationResult:
             "mean_fills": float(np.mean(self.total_option_fills)),
             "mean_front_fills": float(np.mean(self.front_option_fills)),
             "mean_back_fills": float(np.mean(self.back_option_fills)),
-            "informed_fill_share": float(
-                np.sum(self.informed_option_fills) / max(np.sum(self.total_option_fills), 1.0)
+            "informed_fill_share": (
+                float(np.sum(self.informed_option_fills) / total_fills_sum)
+                if (total_fills_sum := float(np.sum(self.total_option_fills))) > 0.0
+                else 0.0
             ),
             "mean_underlying_tx_cost": float(np.mean(self.underlying_tx_cost)),
             "mean_option_hedge_spread_cost": float(np.mean(self.option_hedge_spread_cost)),
@@ -469,6 +471,11 @@ def _compute_calendar_quotes(
     np.ndarray,
 ]:
     """Compute parity-consistent AND calendar-arbitrage-free quotes for front and back slices."""
+    # Keep per-slice inventory skewing (capturing front/back term-structure basis risk) while
+    # evaluating hard quote-pull risk limits against combined net 2-expiry portfolio Greeks.
+    net_port_vega = np.sum(pos_front * chain_front.vega, axis=1) + np.sum(pos_back * chain_back.vega, axis=1)
+    net_port_gamma = np.sum(pos_front * chain_front.gamma, axis=1) + np.sum(pos_back * chain_back.gamma, axis=1)
+
     q_f = compute_desk_quotes(
         policy=policy,
         forward=forward,
@@ -485,6 +492,8 @@ def _compute_calendar_quotes(
         rate=rate,
         p_regime=p_regime,
         p_toxic=p_toxic,
+        net_port_vega=net_port_vega,
+        net_port_gamma=net_port_gamma,
     )
     q_b = compute_desk_quotes(
         policy=policy,
@@ -502,6 +511,8 @@ def _compute_calendar_quotes(
         rate=rate,
         p_regime=p_regime,
         p_toxic=p_toxic,
+        net_port_vega=net_port_vega,
+        net_port_gamma=net_port_gamma,
     )
 
     # Guarantee desk's own reservation surface satisfies w_res(K, T_back) >= w_res(K, T_front)
@@ -573,6 +584,8 @@ def _execute_back_straddle_hedge(
     pos_back: np.ndarray,
     gamma_thresh: float,
     vega_thresh: float,
+    min_straddle_gamma: float = 0.0,
+    min_straddle_vega: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Cross back-month ATM straddle spread when net short Gamma or Vega breaches risk threshold.
 
@@ -592,17 +605,22 @@ def _execute_back_straddle_hedge(
     straddle_gamma = chain_back.gamma[ar, atm_idx] + chain_back.gamma[ar, n_k + atm_idx]
     straddle_vega = chain_back.vega[ar, atm_idx] + chain_back.vega[ar, n_k + atm_idx]
 
+    # Minimum hedge-effectiveness guard: skip trading if spot moved far outside strike grid
+    # so the nearest back straddle has negligible gamma/vega (avoids burning spread for ~0 relief).
+    g_eff_ok = straddle_gamma > max(min_straddle_gamma, 1e-12)
+    v_eff_ok = straddle_vega > max(min_straddle_vega, 1e-12)
+
     g_target = cal_policy.hedge_target_frac * gamma_thresh
     v_target = cal_policy.hedge_target_frac * vega_thresh
 
     # Buy back-month ATM straddle when net short Gamma or net short Vega breaches threshold
     q_buy_g = np.where(
-        port_gamma < -gamma_thresh,
+        (port_gamma < -gamma_thresh) & g_eff_ok,
         (-g_target - port_gamma) / np.maximum(straddle_gamma, 1e-12),
         0.0,
     )
     q_buy_v = np.where(
-        port_vega < -vega_thresh,
+        (port_vega < -vega_thresh) & v_eff_ok,
         (-v_target - port_vega) / np.maximum(straddle_vega, 1e-12),
         0.0,
     )
@@ -613,7 +631,7 @@ def _execute_back_straddle_hedge(
         # and size via min(gamma_excess, vega_excess) so post-trade BOTH Gamma >= g_target > 0
         # and Vega >= v_target > 0. This guarantees full hysteresis separation from the short-side
         # buy trigger and provably eliminates gamma-vs-vega ping-pong oscillation.
-        can_sell = (port_gamma > gamma_thresh) & (port_vega > vega_thresh)
+        can_sell = (port_gamma > gamma_thresh) & (port_vega > vega_thresh) & g_eff_ok & v_eff_ok
         q_sell_raw = np.minimum(
             (port_gamma - g_target) / np.maximum(straddle_gamma, 1e-12),
             (port_vega - v_target) / np.maximum(straddle_vega, 1e-12),
@@ -666,6 +684,11 @@ def run_calendar_simulation(
     - Zero single-slice AND zero calendar arbitrage violations across 100% of paths and steps.
     - Strict causality (zero lookahead in quoting, Bayesian estimation, or cross-expiry hedging).
     """
+    if not (0.0 <= cal_policy.hedge_target_frac < 1.0):
+        raise ValueError(
+            f"hedge_target_frac must lie in [0.0, 1.0), got {cal_policy.hedge_target_frac}"
+        )
+
     rng = np.random.default_rng(seed)
     n_paths = paths.n_paths
     m = paths.n_steps
@@ -724,6 +747,8 @@ def run_calendar_simulation(
 
     gamma_hedge_thresh = cal_policy.gamma_hedge_thresh_mult * atm_gamma_f0
     vega_hedge_thresh = cal_policy.vega_hedge_thresh_mult * atm_vega_f0
+    min_straddle_gamma = 0.05 * (2.0 * atm_gamma_b0)
+    min_straddle_vega = 0.05 * (2.0 * atm_vega_b0)
 
     # Portfolio state with Neumaier compensated cash
     cash = np.zeros(n_paths, dtype=np.float64)
@@ -733,6 +758,19 @@ def run_calendar_simulation(
     und_pos = np.zeros(n_paths, dtype=np.float64)
 
     est = BayesianToxicityEstimator(n_paths=n_paths, dt_years=paths.dt_years, cfg=estimator_cfg)
+    shadow_est_f = (
+        ShadowDeltaEstimator(n_paths=n_paths, dt_years=paths.dt_years, cfg=policy.shadow_delta_cfg)
+        if policy.use_shadow_delta
+        else None
+    )
+    shadow_est_b = (
+        ShadowDeltaEstimator(n_paths=n_paths, dt_years=paths.dt_years, cfg=policy.shadow_delta_cfg)
+        if policy.use_shadow_delta
+        else None
+    )
+    if shadow_est_f is not None and shadow_est_b is not None:
+        shadow_est_f.seed_initial_smile(paths.strikes, paths.strike_vols_front[:, 0, :])
+        shadow_est_b.seed_initial_smile(paths.strikes, paths.strike_vols_back[:, 0, :])
     ref_hs_both = np.concatenate([paths.ref_half_spreads_front, paths.ref_half_spreads_back])
 
     attrib = PnLAttribution.zeros(n_paths)
@@ -814,8 +852,10 @@ def run_calendar_simulation(
             calendar_arb_violations += count_calendar_no_arbitrage_violations(
                 paths.strikes, f_cur, ttm_f, ttm_b, vf_cur, vb_cur, ch_f.price, ch_b.price, bid_f, ask_f, bid_b, ask_b, rate=paths.rate
             )
+            res_ch_f = price_full_chain(f_cur, paths.strikes, ttm_f, res_vf, rate=paths.rate)
+            res_ch_b = price_full_chain(f_cur, paths.strikes, ttm_b, res_vb, rate=paths.rate)
             calendar_arb_violations += count_calendar_no_arbitrage_violations(
-                paths.strikes, f_cur, ttm_f, ttm_b, res_vf, res_vb, ch_f.price, ch_b.price, bid_f, ask_f, bid_b, ask_b, rate=paths.rate
+                paths.strikes, f_cur, ttm_f, ttm_b, res_vf, res_vb, res_ch_f.price, res_ch_b.price, bid_f, ask_f, bid_b, ask_b, rate=paths.rate
             )
 
         # Customer fills on front and back slices
@@ -880,6 +920,8 @@ def run_calendar_simulation(
             pos_back=pos_b,
             gamma_thresh=gamma_hedge_thresh,
             vega_thresh=vega_hedge_thresh,
+            min_straddle_gamma=min_straddle_gamma,
+            min_straddle_vega=min_straddle_vega,
         )
         _neumaier_add(cash, cash_comp, trade_cash_h)
         opt_mtm_post_h = np.sum(pos_f * ch_f.price, axis=1) + np.sum(pos_b * ch_b.price, axis=1)
@@ -889,9 +931,14 @@ def run_calendar_simulation(
         back_straddle_lots[:] += np.abs(q_str)
         back_hedge_count[:] += (np.abs(q_str) > 1e-10).astype(np.float64)
 
-        # Underlying delta hedge on combined 2-expiry book
+        # Underlying delta hedge on combined 2-expiry book (optionally using causal Shadow Delta)
         ch_both = _concat_chains(ch_f, ch_b)
         pos_both = np.concatenate([pos_f, pos_b], axis=1)
+        shadow_d_sigma_both: np.ndarray | None = None
+        if shadow_est_f is not None and shadow_est_b is not None:
+            ds_sh_f = shadow_est_f.predict_d_sigma_df(f_cur, paths.strikes, vf_cur)
+            ds_sh_b = shadow_est_b.predict_d_sigma_df(f_cur, paths.strikes, vb_cur)
+            shadow_d_sigma_both = np.concatenate([ds_sh_f, ds_sh_f, ds_sh_b, ds_sh_b], axis=1)
         du = compute_delta_hedge(
             policy=policy,
             step=step_idx,
@@ -903,6 +950,7 @@ def run_calendar_simulation(
             chain=ch_both,
             p_stress=est.p_stress,
             rate=paths.rate,
+            shadow_d_sigma_df=shadow_d_sigma_both,
         )
         tx = policy.tx_cost_rate * np.abs(du) * f_cur
         und_pos[:] += du
@@ -985,7 +1033,7 @@ def run_calendar_simulation(
         _neumaier_add(attrib.volga_pnl, attrib_comp.volga_pnl, d_volga)
         _neumaier_add(attrib.higher_order_residual, attrib_comp.higher_order_residual, d_resid)
 
-        # Causal Bayesian update BEFORE step t+1 quoting
+        # Causal Bayesian & optional Shadow Delta update BEFORE step t+1 quoting/hedging
         log_ret = np.log(f_next / f_prev)
         est.update_market(
             log_ret=log_ret,
@@ -993,6 +1041,9 @@ def run_calendar_simulation(
             ref_half_spreads=ref_hs_both,
             df=df,
         )
+        if shadow_est_f is not None and shadow_est_b is not None:
+            shadow_est_f.update(log_ret=log_ret, strikes=paths.strikes, res_vols=vf_next)
+            shadow_est_b.update(log_ret=log_ret, strikes=paths.strikes, res_vols=vb_next)
 
         if t < m - 1:
             opt_mtm = _quote_fill_hedge(
@@ -1037,7 +1088,9 @@ def run_calendar_simulation(
         + np.sum(pos_f * ch_f_t.price, axis=1)
         + np.sum(pos_b * ch_b_t.price, axis=1)
     )
-    eff_tol = conservation_tol * max(1.0, f0 / 100.0)
+    gross_mag = attrib.gross_component_magnitude
+    scale_factor = max(1.0, f0 / 100.0, gross_mag / 1000.0) if np.isfinite(gross_mag) else max(1.0, f0 / 100.0)
+    eff_tol = conservation_tol * scale_factor
     attrib.assert_conservation(tol=eff_tol)
 
     return CalendarSimulationResult(

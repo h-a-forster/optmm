@@ -15,13 +15,13 @@ All tests and lint checks must pass cleanly before committing.
 
 ## Core invariants
 
-1. **Analytical Greeks accuracy**: Black-76 analytical Delta, Gamma, Vega, Theta, Vanna, and Volga match central finite differences to `< 1e-8` relative/absolute tolerance across strikes, maturities, volatilities, and rates.
+1. **Analytical Greeks accuracy**: Black-76 analytical Delta, Gamma, Vega, Theta, Vanna, Volga, and Charm match central finite differences to `< 1e-8` across 108 core strike/maturity/volatility/rate states (`< 1e-6` across extreme deep-ITM/OTM, BTC-scale, and near-expiry states), and satisfy the Black-76 PDE identity to `< 1e-12` (`< 1e-11` relative on extreme states).
 2. **Put-call parity & static/calendar no-arbitrage**:
-   - At every strike $K$, pricing satisfies $|C(K) - P(K) - e^{-rT}(F - K)| < 10^{-12}$.
-   - Desk quotes satisfy zero conversion/reversal arbitrage (`C_bid - P_ask <= D*(F - K) <= C_ask - P_bid`), cross-strike monotonicity (`C_bid(K_{i+1}) <= C_ask(K_i)`, `P_bid(K_i) <= P_ask(K_{i+1})`), and butterfly convexity at every step.
+   - At every strike $K$, pricing satisfies $|C(K) - P(K) - e^{-rT}(F - K)| < 10^{-12}$ at normalized scale (and $< 10^{-15} \cdot F$, i.e. $< 10^{-11}$ on BTC-scale forwards with $r \neq 0$).
+   - Desk quotes satisfy price bounds, zero conversion/reversal arbitrage (`C_bid - P_ask <= D*(F - K) <= C_ask - P_bid`), all-pairs cross-strike vertical monotonicity/spread-cap bounds, and all-triples synthetic Call/Put butterfly convexity at every step (with strict non-finite rejection).
    - Two-expiry calendar books additionally enforce total implied variance monotonicity `w(k, T_back) >= w(k, T_front)` and quote-level calendar no-arbitrage across 100% of paths and steps (`calendar_arb_violations == 0`).
 3. **Exact P&L conservation law**:
-   - On every step and every simulated path (single- and two-expiry), `Spread/Edge + Delta + Gamma + Theta + Vega + Vanna + Volga + Financing + Hedge TxCost + Higher-Order Residual == Exact Total MTM P&L` within `< 1e-12` (with self-financing cash interest `cash * (exp(r * dt) - 1)` when `r != 0`).
+   - On every step and every simulated path (single- and two-expiry), `Spread/Edge + Delta + Gamma + Theta + Vega + Vanna + Volga + Financing + Hedge TxCost + Higher-Order Residual == Exact Total MTM P&L` within `< 1e-12` at normalized scale (`F_0 = 100`, and `< 1e-14 * F_0` / float64 ULP-scaled on BTC/ETH and large-notional runs, with self-financing cash interest `cash * (exp(r * dt) - 1)` when `r != 0` and strict non-finite rejection).
 4. **Causal online estimation**:
    - Both the dual-channel Bayesian flow-toxicity / vol-regime filter and the Shadow Delta estimator (`d_sigma_imp / dF` from causal past observations and the desk's own current quoted smile slope) use strictly causal $\mathcal{F}_t$ data; never future prices or regimes.
 5. **Reproducibility**:

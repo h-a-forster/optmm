@@ -72,8 +72,10 @@ class SimulationResult:
             "cvar05_pnl": cvar05,
             "win_rate": float(np.mean(pnl > 0.0)),
             "mean_fills": float(np.mean(self.total_option_fills)),
-            "informed_fill_share": float(
-                np.sum(self.informed_option_fills) / max(np.sum(self.total_option_fills), 1.0)
+            "informed_fill_share": (
+                float(np.sum(self.informed_option_fills) / total_fills_sum)
+                if (total_fills_sum := float(np.sum(self.total_option_fills))) > 0.0
+                else 0.0
             ),
             "mean_hedge_turnover": float(np.mean(self.hedge_turnover_notional)),
             "mean_hedge_count": float(np.mean(self.hedge_trade_count)),
@@ -280,6 +282,9 @@ def run_simulation(
     hedge_count += (np.abs(du0) > 1e-10).astype(np.float64)
 
     if record_trace:
+        tr_p_stress[0] = est.p_stress[0]
+        tr_p_regime[0] = est.p_regime[0]
+        tr_p_toxic[0] = est.p_toxic[0]
         tr_spread_mult[0] = q0.spread_mult[0]
         tr_net_delta[0] = float(np.sum(opt_pos[0] * chain_t.delta[0]) + und_pos[0])
         tr_gamma[0] = float(np.sum(opt_pos[0] * chain_t.gamma[0]))
@@ -511,8 +516,10 @@ def run_simulation(
 
     # Compute independent exact terminal MTM wealth and assert P&L conservation law
     attrib.exact_total_pnl = (cash + cash_comp) + np.sum(opt_pos * chain_t.price, axis=1)
-    # Strictly < 1e-12 at unit/100 scale, and < 1e-14 * f0 (near float64 ULP) on $1.6k ETH / $60k BTC
-    eff_tol = conservation_tol * max(1.0, f0 / 100.0)
+    # Strictly < 1e-12 at unit/100 scale, < 1e-14 * f0 on ETH/BTC, and ULP-safe at huge lot_size/rate
+    gross_mag = attrib.gross_component_magnitude
+    scale_factor = max(1.0, f0 / 100.0, gross_mag / 1000.0) if np.isfinite(gross_mag) else max(1.0, f0 / 100.0)
+    eff_tol = conservation_tol * scale_factor
     attrib.assert_conservation(tol=eff_tol)
 
     trace_obj = (

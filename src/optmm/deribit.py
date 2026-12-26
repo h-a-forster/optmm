@@ -92,7 +92,7 @@ def build_deribit_replay_paths(
     atm_ivs = np.broadcast_to(ds.atm_iv_path[np.newaxis, :], (n_paths, m + 1)).copy()
     strike_vols = np.broadcast_to(ds.mark_iv_matrix[np.newaxis, :, :], (n_paths, m + 1, len(ds.strikes))).copy()
 
-    # Empirically mark steps where rolling 1-min realized vol exceeds ATM IV as stressed
+    # Empirically mark steps where single-bar realized vol exceeds ATM IV as stressed (diagnostic only)
     log_ret = np.diff(np.log(ds.forward_path))
     inst_rv = np.concatenate([[ds.realized_vol_annualized], np.abs(log_ret) / np.sqrt(dt_years)])
     regimes_1d = (inst_rv > ds.atm_iv_path * 1.15).astype(np.int8)

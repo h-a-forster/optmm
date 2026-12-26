@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from optmm.experiments import ExperimentScale, run_all_experiments
+import pytest
+
+from optmm.experiments import ExperimentScale, main, run_all_experiments
 from optmm.plotting import render_all_figures
 
 
@@ -46,3 +48,11 @@ def test_experiments_and_figures_smoke(tmp_path: Path) -> None:
     for fig_path in figs:
         assert fig_path.exists()
         assert fig_path.stat().st_size > 10_000
+
+
+def test_experiments_cli_validation() -> None:
+    """Installed CLI entry point rejects non-positive --n-paths and --n-replay."""
+    with pytest.raises(SystemExit):
+        main(["--n-paths", "0"])
+    with pytest.raises(SystemExit):
+        main(["--n-replay", "-5"])

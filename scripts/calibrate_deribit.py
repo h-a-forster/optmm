@@ -108,7 +108,14 @@ def extract_currency_dataset(
             for i in range(n_strikes):
                 c_row = snap_by_k[i].get("C")
                 p_row = snap_by_k[i].get("P")
-                if c_row is None or p_row is None:
+                if (
+                    c_row is None
+                    or p_row is None
+                    or c_row[3] is None
+                    or c_row[4] is None
+                    or p_row[3] is None
+                    or p_row[4] is None
+                ):
                     ok = False
                     break
                 # Mark IV (percent -> decimal)
@@ -168,8 +175,11 @@ def extract_currency_dataset(
     # Median half-spreads in USD (OTM-preferred reference spread, plus per-side)
     c_half = [round(0.5 * float(np.median(s)), 4) if s else 0.0 for s in call_spreads_usd]
     p_half = [round(0.5 * float(np.median(s)), 4) if s else 0.0 for s in put_spreads_usd]
-    # Liquid OTM/ATM half-spread for parity-consistent market quoting: min(call, put) at each strike
-    ref_half = [round(min(c, p), 4) for c, p in zip(c_half, p_half, strict=True)]
+    # Liquid OTM/ATM half-spread for parity-consistent market quoting: min of positive observed sides
+    ref_half = []
+    for c, p in zip(c_half, p_half, strict=True):
+        pos = [v for v in (c, p) if v > 0.0]
+        ref_half.append(round(min(pos), 4) if pos else 0.0)
 
     return {
         "currency": ccy,
